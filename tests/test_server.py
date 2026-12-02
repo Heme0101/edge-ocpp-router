@@ -7,8 +7,8 @@ import re
 
 import pytest
 
-import gateway
-import server
+from edge_router import gateway, server
+
 from conftest import OFF_PEAK, PEAK
 
 ACCEPT = {"status": "Accepted"}

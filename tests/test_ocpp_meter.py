@@ -1,6 +1,6 @@
 import pytest
 
-from ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values
+from edge_router.ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values
 
 
 def mv(*samples, more=()):

@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 
 from websockets.asyncio.client import connect
 
-from config import DEFAULT_CONFIG_PATH, load_site_config
-from gateway import CHARGE_POINT_MAX_PROFILE, TX_DEFAULT_PROFILE, TX_PROFILE
+from edge_router.config import DEFAULT_CONFIG_PATH, load_site_config
+from edge_router.gateway import CHARGE_POINT_MAX_PROFILE, TX_DEFAULT_PROFILE, TX_PROFILE
 
 TICK_S = 0.5                        # physics step (real seconds)
 

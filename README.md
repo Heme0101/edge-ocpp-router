@@ -11,7 +11,7 @@ fleet depots, and landlord/HOA buildings.
 
 ## Reference site
 
-`site_config.json` describes a realistic small building: a small commercial or HOA
+`config/site_config.json` describes a realistic small building: a small commercial or HOA
 building with six Level-2 chargers in its parking area. The config records the physical
 equipment, and the server refuses to start if a kW setting is more than that equipment
 can carry.
@@ -40,29 +40,57 @@ flowchart LR
     CP2["Charger CP_2"] <-- "OCPP 1.6J / WebSocket" --> WS
     GRID["Grid signal poller<br/>(stub: CAISO / GridStatus)"] -. "grid_signal_cap_kw" .-> CS
 
-    subgraph server.py
+    subgraph edge_router/server.py
         WS["WebSocket glue<br/>ws://host:9000/&lt;charger id&gt;"] --> CS["CentralSystem<br/>chargers, connectors, sessions"]
         LOOP["allocation loop<br/>every allocation_interval_s,<br/>or at once when the CT is over the limit"] --> CS
     end
 
-    CS -- "readings" --> METER["ocpp_meter.py<br/>parse SoC / Wh / W / A"]
-    CS -- "loads, caps, weights" --> GW["gateway.py<br/>pure allocation math"]
-    CFG["site_config.json"] --> CONF["config.py<br/>strict validation"] --> CS
+    CS -- "readings" --> METER["edge_router/ocpp_meter.py<br/>parse SoC / Wh / W / A"]
+    CS -- "loads, caps, weights" --> GW["edge_router/gateway.py<br/>pure allocation math"]
+    CFG["config/site_config.json"] --> CONF["edge_router/config.py<br/>strict validation"] --> CS
     CS -- "SetChargingProfile, ChangeConfiguration,<br/>RemoteStopTransaction" --> WS
-    CS -- "one line per finished session" --> LOG[("sessions.jsonl")]
-    CS -- "state, savings" --> DASH["dashboard.py<br/>http://host:8000<br/>GET /api/state"]
-    DASH --> BROWSER["dashboard.html<br/>(polls every 1 s)"]
+    CS -- "one line per finished session" --> LOG[("data/sessions.jsonl")]
+    CS -- "state, savings" --> DASH["edge_router/dashboard.py<br/>http://host:8000<br/>GET /api/state"]
+    DASH --> BROWSER["edge_router/static/dashboard.html<br/>(polls every 1 s)"]
 ```
 
-| File | Role |
+### Project layout
+
+```
+edge-ocpp-router/
+├── edge_router/              the application (a Python package)
+│   ├── server.py             OCPP central system + entry point for a real site
+│   ├── gateway.py            pure allocation and savings math
+│   ├── ocpp_meter.py         meter-value parsing
+│   ├── config.py             config loading and validation
+│   ├── dashboard.py          JSON API and dashboard HTTP server
+│   ├── static/
+│   │   └── dashboard.html    the dashboard page (Tailwind CSS embedded, works offline)
+│   └── sim/
+│       ├── chargers.py       simulated chargers and CT meter
+│       └── demo.py           interactive demo entry point
+├── config/
+│   ├── site_config.json      the real site's configuration
+│   └── site_config.demo.json the demo site's configuration
+├── tests/                    pytest suite (conftest.py + test_*.py)
+├── tailwind/                 sources for rebuilding the dashboard CSS
+├── data/                     runtime output: sessions.jsonl (git-ignored, created on demand)
+├── pytest.ini
+└── requirements.txt / requirements-dev.txt
+```
+
+| Module | Role |
 |---|---|
-| `server.py` | `CentralSystem` (all logic, no sockets) plus the WebSocket glue, allocation loop and grid poller. |
-| `gateway.py` | Pure math: other-load estimate, EV budget, priority weights, capped weighted split, transition-safe limits, charging-profile messages. |
-| `ocpp_meter.py` | Reads `meterValue → sampledValue` (and simple `{"soc": ..}` JSON) into fixed units. |
-| `config.py` | Loads and strictly validates `site_config.json`. |
-| `sim_chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
-| `dashboard.py` / `dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
-| `demo.py` | One-process interactive demo: controller + simulated site + dashboard with demo controls. |
+| `edge_router/server.py` | `CentralSystem` (all logic, no sockets) plus the WebSocket glue, allocation loop and grid poller. |
+| `edge_router/gateway.py` | Pure math: other-load estimate, EV budget, priority weights, capped weighted split, transition-safe limits, charging-profile messages. |
+| `edge_router/ocpp_meter.py` | Reads `meterValue → sampledValue` (and simple `{"soc": ..}` JSON) into fixed units. |
+| `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
+| `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
+| `edge_router/dashboard.py` / `static/dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
+| `edge_router/sim/demo.py` | One-process interactive demo: controller + simulated site + dashboard with demo controls. |
+
+Run every command from the repository root: the modules are started with `python -m`,
+which needs the root on Python's path.
 
 ## Quick start
 
@@ -71,10 +99,10 @@ python3 -m venv venv
 venv/bin/pip install -r requirements-dev.txt
 
 # terminal 1
-venv/bin/python server.py
+venv/bin/python -m edge_router.server
 
 # terminal 2
-venv/bin/python sim_chargers.py
+venv/bin/python -m edge_router.sim.chargers
 ```
 
 The simulator starts six chargers. They boot, accept the 0 W default for new sessions,
@@ -109,11 +137,11 @@ venv/bin/pytest -q
 ## Live dashboard and interactive demo
 
 ```bash
-venv/bin/python demo.py          # then open http://localhost:8000
+venv/bin/python -m edge_router.sim.demo      # then open http://localhost:8000
 ```
 
-`demo.py` runs the real controller, ten simulated chargers and a simulated CT meter in one
-process, using `site_config.demo.json`. That file describes a mid-size commercial
+The demo runs the real controller, ten simulated chargers and a simulated CT meter in one
+process, using `config/site_config.demo.json`. That file describes a mid-size commercial
 building: 480 V 3-phase, a 1200 A main breaker and a 750 kVA transformer (675 kW
 continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and 48 A /
 208 V chargers (9.984 kW). The page refreshes every second and shows:
@@ -135,7 +163,7 @@ continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and
 * **Recent warnings and critical alerts.**
 
 The demo controls change only the **simulated building**. The controller sees what the
-simulated CT reports, exactly as on a real site. `server.py` serves the same dashboard,
+simulated CT reports, exactly as on a real site. `edge_router.server` serves the same dashboard,
 read-only: on a live site the demo endpoints answer 404, so nothing on the network can
 fake the building load. The page loads Tailwind from its CDN, so the browser needs
 internet access for styling.
@@ -177,6 +205,22 @@ These are estimates for demonstrating value, **not a bill**. Real demand charges
 the rate schedule (e.g. B-19 vs. B-20, seasonal rates, and max-demand charges outside
 the peak), and on whether unmanaged cars would really have charged at full power then.
 
+### Rebuilding the dashboard CSS
+
+The dashboard's Tailwind CSS is pre-built and embedded in
+`edge_router/static/dashboard.html`, so the page needs no internet and no build step to
+run. Rebuild it only after adding Tailwind classes to the page. Download the
+[Tailwind v3.4.17 standalone CLI](https://github.com/tailwindlabs/tailwindcss/releases/tag/v3.4.17)
+for your platform (no Node.js needed), then, from the repository root:
+
+```bash
+./tailwindcss-linux-x64 -c tailwind/tailwind.config.js -i tailwind/tailwind.input.css \
+    -o tailwind/dashboard.css --minify
+```
+
+Paste the new `tailwind/dashboard.css` over the first `<style>` block in
+`dashboard.html` and restart. Don't commit the CLI binary.
+
 ### Simulator options
 
 | Option | Effect |
@@ -186,7 +230,7 @@ the peak), and on whether unmanaged cars would really have charged at full power
 | `--hvac-kw 15 --hvac-period 60` | An HVAC compressor that runs 60 s on, 60 s off. |
 | `--noise-pct 2` | Each CT reading varies by up to ±2 % of the base load. |
 | `--arrival-spread 20` | Cars plug in at random times within 20 s of startup (0 = all at once). |
-| `--charger-kw 6.656` | Each charger's hardware rating (defaults from `site_config.json`). |
+| `--charger-kw 6.656` | Each charger's hardware rating (defaults from `config/site_config.json`). |
 | `--ct-interval 1` | Seconds between CT readings. |
 | `--reject-tx CP_2` | CP_2 rejects TxProfile, so the server falls back to ChargePointMaxProfile. |
 | `--reject-all CP_2` | CP_2 rejects every profile, so the server sends RemoteStopTransaction and raises a CRITICAL alert. |
@@ -330,7 +374,7 @@ For each session, the server tracks plug-in time, duration, transaction start/st
 kWh delivered (from `meterStart`/`Energy.Active.Import.Register`/`meterStop`) and start
 and end SoC. Each finished session is appended as one JSON line to `session_log_path`.
 
-## Configuration (`site_config.json`)
+## Configuration (`config/site_config.json`)
 
 Every key is required, except the three tariff rates. Give all three or none; without
 them, savings are shown in kW and kWh only. An unknown key, a wrong type or an
@@ -372,7 +416,7 @@ bounds catch cents typed as dollars.
 | `server.profile_refresh_s` | 30.0 | Re-send an unchanged limit this often. |
 | `server.call_timeout_s` | 10.0 | Wait this long for a charger's reply. |
 | `server.meter_sample_interval_s` | 5 | `MeterValueSampleInterval` pushed to chargers (whole seconds, below `stale_after_s`). |
-| `server.session_log_path` | `sessions.jsonl` | Finished-session log (relative to the config file); `null` to disable. |
+| `server.session_log_path` | `../data/sessions.jsonl` | Finished-session log (relative to the config file, so `data/sessions.jsonl` in the repository); `null` to disable. |
 
 ## Codes, standards and policies this design assumes
 
@@ -395,7 +439,7 @@ This is engineering guidance, not legal advice. The authority having jurisdictio
   (NIST Handbook 44, §3.40 "Electric Vehicle Fueling Systems"; enforced in California by
   the Division of Measurement Standards). The kWh this router records come from charger
   telemetry for load management. **Do not bill from them.**
-* **Privacy.** `sessions.jsonl` contains `idTag`s and plug-in times, which can identify
+* **Privacy.** `data/sessions.jsonl` contains `idTag`s and plug-in times, which can identify
   drivers. Under California's CCPA/CPRA, that log needs a retention and access policy.
 * **Utility tariffs.** The PG&E peak window (16:00–21:00) is configuration. Check it
   against the site's actual rate schedule.

@@ -1,7 +1,7 @@
 """Interactive demo: the real controller, simulated chargers and CT meter, and the live
 dashboard with demo controls, all in one process.
 
-    python demo.py              then open http://localhost:8000
+    python -m edge_router.sim.demo      then open http://localhost:8000
 
 The dashboard's controls change the SIMULATED building: the base (non-EV) load, a
 temporary HVAC spike, and the tariff peak window. The controller is not told about any
@@ -18,14 +18,11 @@ import argparse
 import asyncio
 import logging
 import math
-from pathlib import Path
 
-import dashboard
-import server
-from config import ConfigError, load_site_config
-from sim_chargers import SimCharger, SimSiteMeter, parse_cars
+from edge_router import dashboard, server
+from edge_router.config import DEMO_CONFIG_PATH, ConfigError, load_site_config
+from edge_router.sim.chargers import SimCharger, SimSiteMeter, parse_cars
 
-DEMO_CONFIG_PATH = Path(__file__).with_name("site_config.demo.json")
 DEFAULT_CARS = "CP_1:12,CP_2:25,CP_3:38,CP_4:47,CP_5:none,CP_6:58,CP_7:66,CP_8:74,CP_9:83,CP_10:none"
 
 

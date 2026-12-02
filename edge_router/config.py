@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-DEFAULT_CONFIG_PATH = Path(__file__).with_name("site_config.json")
+CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
+DEFAULT_CONFIG_PATH = CONFIG_DIR / "site_config.json"
+DEMO_CONFIG_PATH = CONFIG_DIR / "site_config.demo.json"
 
 _SCHEMA = {
     "site": {"panel_limit_kw", "safety_margin_kw", "site_meter_id", "timezone"},

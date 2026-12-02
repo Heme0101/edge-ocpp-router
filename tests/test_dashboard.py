@@ -3,14 +3,15 @@ tests use a real socket on 127.0.0.1 only."""
 import asyncio
 import json
 import logging
+import re
 
 import pytest
 
-import dashboard
-import server
+from edge_router import dashboard, server
+from edge_router.sim.chargers import SimSiteMeter
+from edge_router.sim.demo import DemoController
+
 from conftest import PEAK
-from demo import DemoController
-from sim_chargers import SimSiteMeter
 from test_server import Clock, FakeCharger, cycle, make, measure, plug, power, run, session
 
 
@@ -267,7 +268,9 @@ def test_http_dashboard_page(cfg):
         status, headers, body = await http(web.port, b"GET / HTTP/1.1\r\n\r\n")
         assert status == 200 and headers["content-type"].startswith("text/html")
         assert headers["x-frame-options"] == "DENY"
-        assert b"cdn.tailwindcss.com" in body
+        # Works offline: the pre-built Tailwind CSS is embedded, nothing is fetched from outside.
+        assert b"--tw-" in body
+        assert not re.search(rb"""(?:src|href)\s*=\s*["']?(?:https?:)?//""", body)
     with_server(cfg, test)
 
 

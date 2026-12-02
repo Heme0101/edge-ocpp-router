@@ -7,7 +7,7 @@
     POST /api/demo/toggle-peak   {"active": true}  force the peak window; no body = flip,
                                                    null = follow the schedule (demo only)
 
-The demo endpoints exist only when a demo controller is attached (demo.py, which runs
+The demo endpoints exist only when a demo controller is attached (sim/demo.py, which runs
 simulated chargers and a simulated CT meter). On a real site they answer 404: nothing on
 the network can change what the controller believes the building draws.
 
@@ -28,10 +28,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-import gateway
-import server
+from edge_router import gateway, server
 
-DASHBOARD_HTML = Path(__file__).with_name("dashboard.html")
+DASHBOARD_HTML = Path(__file__).resolve().parent / "static" / "dashboard.html"
 ALERTS_KEPT = 50
 MAX_BODY_BYTES = 4096
 MAX_HEADER_LINES = 64
@@ -200,7 +199,7 @@ class Dashboard:
             return _json(200, build_state(self.cs, self.alerts, self.demo))
         if path in ("/api/demo/load", "/api/demo/spike", "/api/demo/toggle-peak"):
             if self.demo is None:
-                return _error(404, "demo controls are disabled on a live site (run demo.py)")
+                return _error(404, "demo controls are disabled on a live site (run python -m edge_router.sim.demo)")
             if method != "POST":
                 return _error(405, "use POST", allow="POST")
             if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":

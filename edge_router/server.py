@@ -22,9 +22,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-import gateway
-from config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, load_site_config
-from ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values, to_number
+from edge_router import gateway
+from edge_router.config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, load_site_config
+from edge_router.ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values, to_number
 
 log = logging.getLogger("edge_ocpp_router")
 
@@ -1268,7 +1268,7 @@ async def start_server(cs: CentralSystem, host: str, port: int):
 
 
 async def main(cfg: SiteConfig):
-    import dashboard
+    from edge_router import dashboard
 
     cs = CentralSystem(cfg)
     server = await start_server(cs, cfg.host, cfg.port)

@@ -3,9 +3,10 @@ the real server, the real simulated chargers and the simulated CT meter."""
 import asyncio
 import dataclasses
 
-import server
+from edge_router import server
+from edge_router.sim.chargers import SimCharger, SimSiteMeter
+
 from conftest import OFF_PEAK
-from sim_chargers import SimCharger, SimSiteMeter
 
 
 CT_RESOLUTION_KW = 0.001                    # the simulated CT reports whole watts (3 decimals of kW)

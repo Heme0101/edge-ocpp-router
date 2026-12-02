@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from datetime import datetime, timezone
 
-from config import SiteConfig
+from edge_router.config import SiteConfig
 
 TX_DEFAULT_PROFILE = "TxDefaultProfile"
 TX_PROFILE = "TxProfile"

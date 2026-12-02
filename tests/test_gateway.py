@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 
 import pytest
 
-import gateway
+from edge_router import gateway
+
 from conftest import OFF_PEAK, PEAK
 
 

@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from config import DEFAULT_CONFIG_PATH, ConfigError, PeakWindow, load_site_config
+from edge_router.config import DEFAULT_CONFIG_PATH, DEMO_CONFIG_PATH, ConfigError, PeakWindow, load_site_config
 
 RAW = json.loads(DEFAULT_CONFIG_PATH.read_text())
 
@@ -86,7 +86,7 @@ def test_charger_min_below_j1772_rejected(tmp_path):
 
 def test_relative_session_log_resolves_next_to_config(tmp_path):
     cfg = load_site_config(write(tmp_path, RAW))
-    assert cfg.session_log_path == str(tmp_path.resolve() / "sessions.jsonl")
+    assert cfg.session_log_path == str(tmp_path.resolve() / RAW["server"]["session_log_path"])
 
 
 def test_null_session_log_disables_it(tmp_path):
@@ -203,7 +203,7 @@ def test_peak_window_past_midnight(minute, inside):
 
 
 def test_demo_config_is_valid():
-    cfg = load_site_config(DEFAULT_CONFIG_PATH.with_name("site_config.demo.json"))
+    cfg = load_site_config(DEMO_CONFIG_PATH)
     assert (cfg.panel_limit_kw, cfg.safety_margin_kw) == (600.0, 120.0)
     assert cfg.continuous_capacity_kw == pytest.approx(675.0)   # 750 kVA transformer x 0.9
     assert cfg.max_charger_kw == 9.984 and cfg.session_log_path is None

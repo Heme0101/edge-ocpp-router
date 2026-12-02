@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-import gateway
+from edge_router import gateway
+
 from conftest import OFF_PEAK, PEAK
 from test_server import FakeCharger, cycle, make, measure, plug, run, session
 

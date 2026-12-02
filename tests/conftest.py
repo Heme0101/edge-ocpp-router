@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from config import load_site_config
+from edge_router.config import load_site_config
 
 # Site time zone is America/Los_Angeles; in November that is PST (UTC-8).
 OFF_PEAK = datetime(2026, 11, 23, 18, 0, tzinfo=timezone.utc)    # 10:00 local
