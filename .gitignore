@@ -7,3 +7,5 @@ __pycache__/
 .vscode/
 sessions.jsonl
 data/
+config/credentials.json
+config/sim_passwords.json

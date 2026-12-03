@@ -6,6 +6,7 @@ message, instead of running a building on a silently wrong number.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -27,7 +28,7 @@ _SCHEMA = {
     "tariff": {"peak_windows", "peak_budget_cap_kw"},
     "grid_signal": {"enabled", "poll_interval_s", "max_age_s"},
     "server": {"host", "port", "dashboard_port", "allocation_interval_s", "profile_refresh_s",
-               "call_timeout_s", "meter_sample_interval_s", "session_log_path"},
+               "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path"},
 }
 # Optional keys: either all of a group are present, or none of them.
 _OPTIONAL = {
@@ -97,6 +98,9 @@ class SiteConfig:
     meter_sample_interval_s: int
     session_log_path: str | None
     dashboard_port: int
+    # Charger and site-meter passwords (see auth.py). None turns authentication off, which
+    # is allowed only while the server listens on loopback.
+    credentials_path: str | None
     # Tariff rates for the savings estimate (None: savings are reported in kW/kWh only).
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
@@ -169,6 +173,12 @@ class SiteConfig:
             raise ConfigError("server.dashboard_port must be a whole number from 0 to 65535")
         if self.dashboard_port != 0 and self.dashboard_port == self.port:
             raise ConfigError("server.dashboard_port must differ from server.port")
+        if self.credentials_path is not None:
+            _check_text("server.credentials_path", self.credentials_path)
+        elif not is_loopback_host(self.host):
+            raise ConfigError("server.credentials_path is required when server.host is not a loopback "
+                              "address: without it, anything on the network could connect as a "
+                              "charger or as the site meter")
         self._check_rates()
 
     def _check_rates(self):
@@ -273,9 +283,8 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
     service = data["electrical_service"]
     tariff, grid, server = data["tariff"], data["grid_signal"], data["server"]
 
-    log_path = server["session_log_path"]
-    if isinstance(log_path, str) and log_path and not Path(log_path).is_absolute():
-        log_path = str(path.resolve().parent / log_path)   # relative to the config file
+    log_path = _relative_to(path, server["session_log_path"])
+    credentials_path = _relative_to(path, server["credentials_path"])
 
     return SiteConfig(
         panel_limit_kw=_num("site.panel_limit_kw", site["panel_limit_kw"]),
@@ -313,10 +322,30 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         meter_sample_interval_s=server["meter_sample_interval_s"],
         session_log_path=log_path,
         dashboard_port=server["dashboard_port"],
+        credentials_path=credentials_path,
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),
     )
+
+
+def _relative_to(config_path: Path, value):
+    """A relative file path in the config is relative to the config file itself."""
+    if isinstance(value, str) and value and not Path(value).is_absolute():
+        return str(config_path.resolve().parent / value)
+    return value
+
+
+def is_loopback_host(host) -> bool:
+    """True if listening on `host` accepts connections from this machine only."""
+    if not isinstance(host, str):
+        return False
+    if host.strip().lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip()).is_loopback
+    except ValueError:
+        return False
 
 
 def _exact_keys(where, section, expected):

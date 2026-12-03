@@ -19,7 +19,7 @@ import asyncio
 import logging
 import math
 
-from edge_router import dashboard, server
+from edge_router import auth, dashboard, server
 from edge_router.config import DEMO_CONFIG_PATH, ConfigError, load_site_config
 from edge_router.sim.chargers import SimCharger, SimSiteMeter, parse_cars
 
@@ -66,23 +66,29 @@ class DemoController:
         }
 
 
-def make_chargers(cfg, cars, time_scale):
+def make_chargers(cfg, cars, time_scale, passwords=None):
     rating_kw = cfg.charger_voltage_v * cfg.charger_max_current_a / 1000
+    passwords = passwords or {}
     return [SimCharger(charger_id, 50.0 if soc is None else soc, reports_soc=soc is not None,
                        battery_kwh=75.0, car_max_kw=11.5, evse_max_kw=rating_kw,
                        voltage_v=cfg.charger_voltage_v, time_scale=time_scale,
                        meter_interval_s=cfg.meter_sample_interval_s,
-                       plug_in_delay_s=1.0 + 1.5 * i, quiet=True)
+                       plug_in_delay_s=1.0 + 1.5 * i, quiet=True, password=passwords.get(charger_id))
             for i, (charger_id, soc) in enumerate(cars)]
 
 
 async def run(cfg, args):
     cs = server.CentralSystem(cfg)
-    ws_server = await server.start_server(cs, cfg.host, cfg.port)
+    # Every simulated charger and the meter log in with their own password, as on a real
+    # site (OCPP 1.6 Security Profile 1). The passwords are random and live in memory only.
+    ids = [cfg.site_meter_id, *(charger_id for charger_id, _ in args.cars)]
+    passwords = {charger_id: auth.generate_password() for charger_id in ids}
+    hashes = await asyncio.to_thread(lambda: {i: auth.hash_password(p) for i, p in passwords.items()})
+    ws_server = await server.start_server(cs, cfg.host, cfg.port, authenticator=auth.Authenticator(hashes))
     url = f"ws://{cfg.host}:{ws_server.sockets[0].getsockname()[1]}"
-    chargers = make_chargers(cfg, args.cars, args.time_scale)
+    chargers = make_chargers(cfg, args.cars, args.time_scale, passwords)
     meter = SimSiteMeter(cfg.site_meter_id, args.base_load_kw, chargers=chargers, interval_s=1.0,
-                         noise_pct=args.noise_pct)
+                         noise_pct=args.noise_pct, password=passwords[cfg.site_meter_id])
     demo = DemoController(cs, meter, max_base_load_kw=args.max_base_load_kw,
                           spike_kw=args.spike_kw, spike_s=args.spike_s)
     web = await dashboard.start_dashboard(cs, cfg.host, cfg.dashboard_port, demo=demo)

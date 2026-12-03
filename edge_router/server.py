@@ -1258,20 +1258,94 @@ async def grid_signal_poller(cs: CentralSystem, fetch=fetch_grid_signal_stub):
         await asyncio.sleep(cs.cfg.grid_signal_poll_interval_s)
 
 
-async def start_server(cs: CentralSystem, host: str, port: int):
-    """Start listening. Returns the websockets server (use .sockets for the bound port)."""
+AUTH_REALM = "edge-ocpp-router"
+REJECTION_LOG_INTERVAL_S = 60.0     # per client address, so a flood can't bury real alerts
+
+
+def make_auth_check(authenticator, *, clock=time.monotonic):
+    """A websockets process_request hook: OCPP 1.6 Security Profile 1 (HTTP Basic auth).
+
+    Runs during the HTTP handshake, before the connection reaches handle_connection, so a
+    refused client never touches the CentralSystem and cannot displace a connected charger
+    that uses the same id. The username must be the charge point id in the URL."""
+    from http import HTTPStatus
+
+    from websockets.exceptions import InvalidHeader
+    from websockets.headers import build_www_authenticate_basic, parse_authorization_basic
+
+    last_logged: dict = {}              # client address -> (last log time, refusals since)
+
+    def refuse(connection, charger_id, reason):
+        address = connection.remote_address[0] if connection.remote_address else "unknown"
+        now = clock()
+        logged_at, since = last_logged.get(address, (None, 0))
+        if logged_at is None or now - logged_at >= REJECTION_LOG_INTERVAL_S:
+            if len(last_logged) > 1000:
+                last_logged.clear()     # bounded memory under a scan from many addresses
+            more = f" (+{since} more from this address in the last minute)" if since else ""
+            log.warning("refused a connection as %s from %s: %s%s",
+                        charger_id if charger_id is not None else "(no id)", address, reason, more)
+            last_logged[address] = (now, 0)
+        else:
+            last_logged[address] = (logged_at, since + 1)
+        response = connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
+        response.headers["WWW-Authenticate"] = build_www_authenticate_basic(AUTH_REALM)
+        return response
+
+    async def check(connection, request):
+        charger_id = charger_id_from_path(request.path)
+        header = request.headers.get("Authorization")
+        if header is None:
+            return refuse(connection, charger_id, "no credentials")
+        try:
+            username, password = parse_authorization_basic(header)
+        except InvalidHeader:
+            return refuse(connection, charger_id, "malformed Authorization header")
+        if charger_id is None or username != charger_id:
+            return refuse(connection, charger_id, "the username is not the charge point id in the URL")
+        if not await authenticator.check_async(charger_id, password):
+            return refuse(connection, charger_id, "unknown id or wrong password")
+        return None                     # accepted: the handshake continues
+
+    return check
+
+
+async def start_server(cs: CentralSystem, host: str, port: int, *, authenticator=None):
+    """Start listening. Returns the websockets server (use .sockets for the bound port).
+
+    authenticator: an auth.Authenticator; every connection must then present valid
+    credentials. None accepts any client (config allows that only on loopback)."""
     from websockets.asyncio.server import serve
 
     connections: dict = {}
     return await serve(lambda ws: handle_connection(cs, connections, ws), host, port,
-                       subprotocols=["ocpp1.6"])
+                       subprotocols=["ocpp1.6"],
+                       process_request=None if authenticator is None else make_auth_check(authenticator))
 
 
-async def main(cfg: SiteConfig):
+def load_authenticator(cfg: SiteConfig):
+    """-> auth.Authenticator, or None when server.credentials_path is null. Raises
+    auth.CredentialsError if the file is missing or damaged."""
+    from edge_router import auth
+
+    if cfg.credentials_path is None:
+        log.warning("charger authentication is OFF (server.credentials_path is null): any program "
+                    "on this machine can connect as a charger or as the site meter")
+        return None
+    authenticator = auth.Authenticator.from_file(cfg.credentials_path)
+    log.info("charger authentication on: %d id(s) in %s", len(authenticator), cfg.credentials_path)
+    if cfg.site_meter_id not in authenticator:
+        log.warning("%s has no credentials: it will be refused, so the EV budget stays at the "
+                    "%.1f kW safe floor. Add it with: python -m edge_router.auth add %s",
+                    cfg.site_meter_id, cfg.stale_floor_kw, cfg.site_meter_id)
+    return authenticator
+
+
+async def main(cfg: SiteConfig, authenticator=None):
     from edge_router import dashboard
 
     cs = CentralSystem(cfg)
-    server = await start_server(cs, cfg.host, cfg.port)
+    server = await start_server(cs, cfg.host, cfg.port, authenticator=authenticator)
     log.info("OCPP 1.6J central system listening on ws://%s:%d", cfg.host, cfg.port)
     web = await dashboard.start_dashboard(cs, cfg.host, cfg.dashboard_port)
     log.info("dashboard on http://%s:%d (demo controls are off on a live site)", cfg.host, web.port)
@@ -1300,7 +1374,13 @@ if __name__ == "__main__":
         site_config = load_site_config(args.config)
     except ConfigError as error:
         raise SystemExit(f"config error: {error}")
+    from edge_router.auth import CredentialsError
     try:
-        asyncio.run(main(site_config))
+        site_authenticator = load_authenticator(site_config)
+    except CredentialsError as error:
+        raise SystemExit(f"credentials error: {error}\nCreate or fix it with: "
+                         f"python -m edge_router.auth add {site_config.site_meter_id} <charger ids...>")
+    try:
+        asyncio.run(main(site_config, site_authenticator))
     except KeyboardInterrupt:
         pass

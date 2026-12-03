@@ -50,6 +50,7 @@
     "profile_refresh_s": 30.0,
     "call_timeout_s": 10.0,
     "meter_sample_interval_s": 5,
-    "session_log_path": "../data/sessions.jsonl"
+    "session_log_path": "../data/sessions.jsonl",
+    "credentials_path": "credentials.json"
   }
 }

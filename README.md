@@ -63,6 +63,7 @@ edge-ocpp-router/
 │   ├── gateway.py            pure allocation and savings math
 │   ├── ocpp_meter.py         meter-value parsing
 │   ├── config.py             config loading and validation
+│   ├── auth.py               charger and site-meter passwords
 │   ├── dashboard.py          JSON API and dashboard HTTP server
 │   ├── static/
 │   │   └── dashboard.html    the dashboard page (Tailwind CSS embedded, works offline)
@@ -71,7 +72,8 @@ edge-ocpp-router/
 │       └── demo.py           interactive demo entry point
 ├── config/
 │   ├── site_config.json      the real site's configuration
-│   └── site_config.demo.json the demo site's configuration
+│   ├── site_config.demo.json the demo site's configuration
+│   └── credentials.json      password hashes (git-ignored, created by edge_router.auth)
 ├── tests/                    pytest suite (conftest.py + test_*.py)
 ├── tailwind/                 sources for rebuilding the dashboard CSS
 ├── data/                     runtime output: sessions.jsonl (git-ignored, created on demand)
@@ -84,6 +86,7 @@ edge-ocpp-router/
 | `edge_router/server.py` | `CentralSystem` (all logic, no sockets) plus the WebSocket glue, allocation loop and grid poller. |
 | `edge_router/gateway.py` | Pure math: other-load estimate, EV budget, priority weights, capped weighted split, transition-safe limits, charging-profile messages. |
 | `edge_router/ocpp_meter.py` | Reads `meterValue → sampledValue` (and simple `{"soc": ..}` JSON) into fixed units. |
+| `edge_router/auth.py` | Charger and site-meter passwords (OCPP 1.6 Security Profile 1) and the command to manage them. |
 | `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
 | `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
 | `edge_router/dashboard.py` / `static/dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
@@ -98,11 +101,15 @@ which needs the root on Python's path.
 python3 -m venv venv
 venv/bin/pip install -r requirements-dev.txt
 
+# once: a password for the site meter and each simulated charger (see "Charger authentication")
+venv/bin/python -m edge_router.auth add SITE_METER CP_1 CP_2 CP_3 CP_4 CP_5 CP_6 \
+    --password-file config/sim_passwords.json
+
 # terminal 1
 venv/bin/python -m edge_router.server
 
 # terminal 2
-venv/bin/python -m edge_router.sim.chargers
+venv/bin/python -m edge_router.sim.chargers --password-file config/sim_passwords.json
 ```
 
 The simulator starts six chargers. They boot, accept the 0 W default for new sessions,
@@ -176,8 +183,9 @@ internet access for styling.
 | `POST /api/demo/spike` | | 150 kW for 30 s (demo only). |
 | `POST /api/demo/toggle-peak` | none, or `{"active": true\|false\|null}` | Flip, force, or (`null`) follow the schedule (demo only). |
 
-POSTs must be `Content-Type: application/json`. There is no TLS and no login: keep the
-dashboard port on a trusted network.
+POSTs must be `Content-Type: application/json`. The dashboard has no TLS and no login
+(chargers do log in; see "Charger authentication"): keep the dashboard port on a trusted
+network.
 
 ### How savings are estimated
 
@@ -365,6 +373,56 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
   10 s later (SAE J1772 gives the car 5 s to follow) is logged as an error once. The site
   stays protected, because its excess shows up in the CT reading as other load.
 
+## Charger authentication
+
+Every charger and the site meter must log in when they connect (OCPP 1.6 Security
+Profile 1: HTTP Basic auth). The username is the charge point id, the last part of the
+URL it connects to, e.g. `ws://host:9000/CP_1`. The password is the charger's own
+`AuthorizationKey`, 16 to 40 characters. The server refuses a connection during the
+handshake, before the controller sees it, if:
+
+* there are no credentials, or the header is malformed
+* the id is unknown or the password is wrong
+* the username is not the id in the URL (one charger's password can't be used as another)
+
+So nothing on the network can connect as `SITE_METER` and feed the controller false
+readings, or take over a real charger's connection by connecting with its id. Refusals
+are logged as warnings, at most once a minute per client address, so a flood of bad
+logins can't bury real alerts.
+
+The server stores only a salted **scrypt** hash of each password, in
+`config/credentials.json` (git-ignored, readable by its owner only). Manage it with:
+
+```bash
+venv/bin/python -m edge_router.auth add CP_7              # random password, printed once
+venv/bin/python -m edge_router.auth add CP_7 --prompt     # type the password the charger already has
+venv/bin/python -m edge_router.auth add CP_7 --replace    # new password for an existing id
+venv/bin/python -m edge_router.auth remove CP_7
+venv/bin/python -m edge_router.auth list
+```
+
+Enter the password in the charger's setup (its OCPP `AuthorizationKey`, or the
+"password" field next to the central-system URL). Restart the server after changing the
+file: it is read once at startup. A removed charger that is still connected stays
+connected until it reconnects or the server restarts.
+
+New **cars** need nothing: they plug into a charger, and only chargers connect to the
+server. A new **charger** must be added before it can connect. Until then it is refused
+and never controlled, so it draws its full hardware rating, unmanaged, if its own
+default allows charging. Add chargers before they are put into service.
+
+* **Startup.** The server will not start if `server.credentials_path` names a missing or
+  damaged file, and it warns if the site meter has no password (the EV budget would stay
+  at the safe floor). `credentials_path: null` turns authentication off; the config
+  refuses that unless `server.host` is a loopback address.
+* **The demo** creates random passwords in memory at startup, so its simulated chargers
+  log in too.
+* **Limit: no encryption yet.** Without TLS (Security Profile 2), passwords and data
+  cross the network in plain text. Anyone who can watch the traffic can read them; only
+  they can impersonate a charger. Add TLS before relying on this on a shared network.
+* `config/sim_passwords.json` holds plain-text passwords for the simulators. Never
+  create one on a real site.
+
 ## Sessions
 
 A session runs from plug-in to unplug (`Available`). Plug-in is detected from
@@ -417,6 +475,7 @@ bounds catch cents typed as dollars.
 | `server.call_timeout_s` | 10.0 | Wait this long for a charger's reply. |
 | `server.meter_sample_interval_s` | 5 | `MeterValueSampleInterval` pushed to chargers (whole seconds, below `stale_after_s`). |
 | `server.session_log_path` | `../data/sessions.jsonl` | Finished-session log (relative to the config file, so `data/sessions.jsonl` in the repository); `null` to disable. |
+| `server.credentials_path` | `credentials.json` | Charger and site-meter password hashes (relative to the config file). `null` turns authentication off, allowed only when `host` is a loopback address. |
 
 ## Codes, standards and policies this design assumes
 

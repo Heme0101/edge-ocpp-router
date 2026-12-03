@@ -50,6 +50,7 @@
     "profile_refresh_s": 30.0,
     "call_timeout_s": 10.0,
     "meter_sample_interval_s": 1,
-    "session_log_path": null
+    "session_log_path": null,
+    "credentials_path": null
   }
 }

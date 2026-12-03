@@ -15,7 +15,9 @@ import uuid
 from datetime import datetime, timezone
 
 from websockets.asyncio.client import connect
+from websockets.headers import build_authorization_basic
 
+from edge_router.auth import CredentialsError, load_password_file
 from edge_router.config import DEFAULT_CONFIG_PATH, load_site_config
 from edge_router.gateway import CHARGE_POINT_MAX_PROFILE, TX_DEFAULT_PROFILE, TX_PROFILE
 
@@ -61,12 +63,20 @@ class OcppClient:
                     future.set_exception(RuntimeError(f"CALLERROR {message[2]}: {message[3]}"))
 
 
+def auth_headers(charge_point_id, password):
+    """OCPP 1.6 Security Profile 1: HTTP Basic auth with the charge point id as username."""
+    if password is None:
+        return None
+    return {"Authorization": build_authorization_basic(charge_point_id, password)}
+
+
 class SimCharger:
     def __init__(self, charger_id, soc, *, reports_soc=True, battery_kwh=60.0, car_max_kw=11.5,
                  evse_max_kw=None, voltage_v=208.0, time_scale=1.0, meter_interval_s=5.0,
-                 plug_in_delay_s=0.0, reject=(), quiet=False):
+                 plug_in_delay_s=0.0, reject=(), quiet=False, password=None):
         self.plug_in_delay_s = plug_in_delay_s    # boot first, then the car arrives this much later
         self.charger_id = charger_id
+        self.password = password            # None: connect without credentials
         self.soc = soc                      # the battery's true level, tracked even if unreported
         self.reports_soc = reports_soc      # False: a J1772 car that does not tell its SoC
         self.battery_kwh, self.car_max_w = battery_kwh, car_max_kw * 1000.0
@@ -186,7 +196,8 @@ class SimCharger:
         await self.client.call("MeterValues", payload)
 
     async def run(self, url):
-        async with connect(f"{url}/{self.charger_id}", subprotocols=["ocpp1.6"]) as ws:
+        async with connect(f"{url}/{self.charger_id}", subprotocols=["ocpp1.6"],
+                           additional_headers=auth_headers(self.charger_id, self.password)) as ws:
             self.client = OcppClient(ws, self.on_call)
             receiver = asyncio.create_task(self.client.receive_forever())
             physics = None
@@ -236,8 +247,9 @@ class SimSiteMeter:
     plus any temporary spike started with start_spike()."""
 
     def __init__(self, meter_id, load_kw, *, chargers=(), interval_s=5.0, dropout_after_s=None,
-                 hvac_kw=0.0, hvac_period_s=None, noise_pct=0.0, seed=None, quiet=False):
+                 hvac_kw=0.0, hvac_period_s=None, noise_pct=0.0, seed=None, quiet=False, password=None):
         self.meter_id, self.load_kw, self.chargers = meter_id, load_kw, list(chargers)
+        self.password = password            # None: connect without credentials
         self.interval_s, self.dropout_after_s, self.quiet = interval_s, dropout_after_s, quiet
         self.hvac_kw, self.hvac_period_s, self.noise_pct = hvac_kw, hvac_period_s, noise_pct
         self._rng = random.Random(seed)
@@ -267,7 +279,8 @@ class SimSiteMeter:
         return self.other_kw() + sum(charger.power_w() for charger in self.chargers) / 1000.0
 
     async def run(self, url):
-        async with connect(f"{url}/{self.meter_id}", subprotocols=["ocpp1.6"]) as ws:
+        async with connect(f"{url}/{self.meter_id}", subprotocols=["ocpp1.6"],
+                           additional_headers=auth_headers(self.meter_id, self.password)) as ws:
             client = OcppClient(ws, lambda action, payload: None)
             receiver = asyncio.create_task(client.receive_forever())
             try:
@@ -311,6 +324,17 @@ def parse_cars(text):
 
 async def main(args):
     url = args.url.rstrip("/")
+    passwords = {}
+    if args.password_file:
+        try:
+            passwords = load_password_file(args.password_file)
+        except CredentialsError as error:
+            raise SystemExit(f"error: {error}")
+        missing = [i for i in [args.site_meter_id, *(c for c, _ in args.cars)] if i not in passwords]
+        if missing:
+            raise SystemExit(f"{args.password_file} has no password for {', '.join(missing)}. Add with: "
+                             f"python -m edge_router.auth add {' '.join(missing)} "
+                             f"--password-file {args.password_file}")
     chargers = []
     for charger_id, soc in args.cars:
         reject = set()
@@ -323,11 +347,13 @@ async def main(args):
                              car_max_kw=args.car_max_kw, evse_max_kw=args.charger_kw,
                              voltage_v=args.charger_voltage, time_scale=args.time_scale,
                              meter_interval_s=args.meter_interval, reject=reject,
-                             plug_in_delay_s=random.uniform(0.0, args.arrival_spread))
+                             plug_in_delay_s=random.uniform(0.0, args.arrival_spread),
+                             password=passwords.get(charger_id))
         chargers.append(charger)
     meter = SimSiteMeter(args.site_meter_id, args.building_load_kw, chargers=chargers,
                          interval_s=args.ct_interval, dropout_after_s=args.ct_dropout_after,
-                         hvac_kw=args.hvac_kw, hvac_period_s=args.hvac_period, noise_pct=args.noise_pct)
+                         hvac_kw=args.hvac_kw, hvac_period_s=args.hvac_period, noise_pct=args.noise_pct,
+                         password=passwords.get(args.site_meter_id))
     await asyncio.gather(meter.run(url), *(charger.run(url) for charger in chargers))
 
 
@@ -366,6 +392,9 @@ if __name__ == "__main__":
                         help="these chargers reject every profile (triggers RemoteStopTransaction)")
     parser.add_argument("--ct-dropout-after", type=float, default=None, metavar="SECONDS",
                         help="stop the CT meter's readings after this long")
+    parser.add_argument("--password-file", metavar="PATH",
+                        help="JSON {id: password} for connecting with credentials (from "
+                             "python -m edge_router.auth add ... --password-file PATH)")
     try:
         asyncio.run(main(parser.parse_args()))
     except KeyboardInterrupt:

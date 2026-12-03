@@ -177,6 +177,8 @@ def test_missing_section(tmp_path):
     ("tariff", "peak_energy_rate_per_kwh", -0.1),
     ("tariff", "peak_energy_rate_per_kwh", 0.10),      # below the off-peak rate
     ("tariff", "offpeak_energy_rate_per_kwh", 0.50),   # above the peak rate
+    ("server", "credentials_path", ""),
+    ("server", "credentials_path", 5),
 ])
 def test_bad_values_rejected(tmp_path, section, key, value):
     with pytest.raises(ConfigError):
@@ -235,3 +237,36 @@ def test_zero_rates_are_allowed(tmp_path):
                           offpeak_energy_rate_per_kwh=0.3)
     cfg = load_site_config(write(tmp_path, data))
     assert cfg.peak_demand_rate_per_kw == 0.0 and cfg.savings_enabled
+
+
+def test_credentials_path_resolves_next_to_config(tmp_path):
+    cfg = load_site_config(write(tmp_path, RAW))
+    assert cfg.credentials_path == str(tmp_path.resolve() / RAW["server"]["credentials_path"])
+
+
+def test_shipped_config_requires_credentials():
+    assert load_site_config().credentials_path is not None
+
+
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1"])
+def test_auth_may_be_off_on_loopback(tmp_path, host):
+    data = with_change("server", "credentials_path", None)
+    data["server"]["host"] = host
+    assert load_site_config(write(tmp_path, data)).credentials_path is None
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "charger-gw.local"])
+def test_auth_required_off_loopback(tmp_path, host):
+    """A server reachable from the network must authenticate chargers and the meter."""
+    data = with_change("server", "credentials_path", None)
+    data["server"]["host"] = host
+    with pytest.raises(ConfigError, match="credentials_path is required"):
+        load_site_config(write(tmp_path, data))
+    data["server"]["credentials_path"] = "credentials.json"
+    assert load_site_config(write(tmp_path, data)).host == host
+
+
+def test_replace_cannot_turn_auth_off_on_a_network_host(tmp_path):
+    cfg = dataclasses.replace(load_site_config(), host="0.0.0.0")
+    with pytest.raises(ConfigError, match="credentials_path is required"):
+        dataclasses.replace(cfg, credentials_path=None)
