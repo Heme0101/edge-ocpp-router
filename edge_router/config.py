@@ -28,7 +28,8 @@ _SCHEMA = {
     "tariff": {"peak_windows", "peak_budget_cap_kw"},
     "grid_signal": {"enabled", "poll_interval_s", "max_age_s"},
     "server": {"host", "port", "dashboard_port", "allocation_interval_s", "profile_refresh_s",
-               "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path"},
+               "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path",
+               "tls_cert_path", "tls_key_path"},
 }
 # Optional keys: either all of a group are present, or none of them.
 _OPTIONAL = {
@@ -101,6 +102,10 @@ class SiteConfig:
     # Charger and site-meter passwords (see auth.py). None turns authentication off, which
     # is allowed only while the server listens on loopback.
     credentials_path: str | None
+    # TLS certificate and private key (PEM) for wss:// and https:// (see tls.py). Both or
+    # neither; required unless the server listens on loopback only.
+    tls_cert_path: str | None
+    tls_key_path: str | None
     # Tariff rates for the savings estimate (None: savings are reported in kW/kWh only).
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
@@ -179,7 +184,20 @@ class SiteConfig:
             raise ConfigError("server.credentials_path is required when server.host is not a loopback "
                               "address: without it, anything on the network could connect as a "
                               "charger or as the site meter")
+        if (self.tls_cert_path is None) != (self.tls_key_path is None):
+            raise ConfigError("server.tls_cert_path and server.tls_key_path: give both, or neither")
+        if self.tls_cert_path is not None:
+            _check_text("server.tls_cert_path", self.tls_cert_path)
+            _check_text("server.tls_key_path", self.tls_key_path)
+        elif not is_loopback_host(self.host):
+            raise ConfigError("server.tls_cert_path and server.tls_key_path are required when server.host "
+                              "is not a loopback address: without TLS, charger passwords and site data "
+                              "cross the network in plain text")
         self._check_rates()
+
+    @property
+    def tls_enabled(self) -> bool:
+        return self.tls_cert_path is not None
 
     def _check_rates(self):
         rates = (self.peak_demand_rate_per_kw, self.peak_energy_rate_per_kwh,
@@ -285,6 +303,8 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
 
     log_path = _relative_to(path, server["session_log_path"])
     credentials_path = _relative_to(path, server["credentials_path"])
+    tls_cert_path = _relative_to(path, server["tls_cert_path"])
+    tls_key_path = _relative_to(path, server["tls_key_path"])
 
     return SiteConfig(
         panel_limit_kw=_num("site.panel_limit_kw", site["panel_limit_kw"]),
@@ -323,6 +343,8 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         session_log_path=log_path,
         dashboard_port=server["dashboard_port"],
         credentials_path=credentials_path,
+        tls_cert_path=tls_cert_path,
+        tls_key_path=tls_key_path,
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),

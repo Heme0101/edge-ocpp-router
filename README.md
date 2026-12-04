@@ -64,6 +64,7 @@ edge-ocpp-router/
 │   ├── ocpp_meter.py         meter-value parsing
 │   ├── config.py             config loading and validation
 │   ├── auth.py               charger and site-meter passwords
+│   ├── tls.py                TLS settings and development certificates
 │   ├── dashboard.py          JSON API and dashboard HTTP server
 │   ├── static/
 │   │   └── dashboard.html    the dashboard page (Tailwind CSS embedded, works offline)
@@ -73,7 +74,8 @@ edge-ocpp-router/
 ├── config/
 │   ├── site_config.json      the real site's configuration
 │   ├── site_config.demo.json the demo site's configuration
-│   └── credentials.json      password hashes (git-ignored, created by edge_router.auth)
+│   ├── credentials.json      password hashes (git-ignored, created by edge_router.auth)
+│   └── tls/                  certificates and keys (git-ignored, created by edge_router.tls)
 ├── tests/                    pytest suite (conftest.py + test_*.py)
 ├── tailwind/                 sources for rebuilding the dashboard CSS
 ├── data/                     runtime output: sessions.jsonl (git-ignored, created on demand)
@@ -87,6 +89,7 @@ edge-ocpp-router/
 | `edge_router/gateway.py` | Pure math: other-load estimate, EV budget, priority weights, capped weighted split, transition-safe limits, charging-profile messages. |
 | `edge_router/ocpp_meter.py` | Reads `meterValue → sampledValue` (and simple `{"soc": ..}` JSON) into fixed units. |
 | `edge_router/auth.py` | Charger and site-meter passwords (OCPP 1.6 Security Profile 1) and the command to manage them. |
+| `edge_router/tls.py` | TLS for `wss://` and `https://` (Security Profile 2 with `auth.py`), plus development certificates. |
 | `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
 | `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
 | `edge_router/dashboard.py` / `static/dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
@@ -183,9 +186,9 @@ internet access for styling.
 | `POST /api/demo/spike` | | 150 kW for 30 s (demo only). |
 | `POST /api/demo/toggle-peak` | none, or `{"active": true\|false\|null}` | Flip, force, or (`null`) follow the schedule (demo only). |
 
-POSTs must be `Content-Type: application/json`. The dashboard has no TLS and no login
-(chargers do log in; see "Charger authentication"): keep the dashboard port on a trusted
-network.
+POSTs must be `Content-Type: application/json`. The dashboard has no login (chargers do
+log in; see "Charger authentication"). It is served over HTTPS when TLS is configured
+(see "TLS encryption"). Keep the dashboard port on a trusted network.
 
 ### How savings are estimated
 
@@ -417,11 +420,62 @@ default allows charging. Add chargers before they are put into service.
   refuses that unless `server.host` is a loopback address.
 * **The demo** creates random passwords in memory at startup, so its simulated chargers
   log in too.
-* **Limit: no encryption yet.** Without TLS (Security Profile 2), passwords and data
-  cross the network in plain text. Anyone who can watch the traffic can read them; only
-  they can impersonate a charger. Add TLS before relying on this on a shared network.
+* **Encryption.** Passwords are only private when TLS is on (next section). Without it
+  they cross the network in plain text, so the config refuses to run without TLS unless
+  the server listens on loopback only.
 * `config/sim_passwords.json` holds plain-text passwords for the simulators. Never
   create one on a real site.
+
+## TLS encryption (wss:// and https://)
+
+With TLS on, chargers connect to `wss://` and the dashboard is served over `https://`,
+using the same certificate. Together with the passwords above, this is OCPP 1.6
+Security Profile 2:
+
+* **Encrypted.** Passwords, readings and limits can't be read or changed on the network.
+  The TLS handshake completes before a charger sends its password.
+* **The server proves who it is.** Each charger checks the server's certificate against
+  the certificate authority (CA) it was told to trust, so nothing can pose as the server.
+* **TLS 1.2 or newer only**, as the OCPP 1.6 security whitepaper requires. Plain `ws://`
+  and `http://` connections to a TLS port are refused before any password is checked.
+
+TLS is required whenever `server.host` is not a loopback address; the config refuses to
+load otherwise. On loopback (the shipped configs) it is optional and off.
+
+**Certificates.** On a real site, use a certificate from your organization's CA for the
+exact name or IP address the chargers connect to, and load that CA into each charger as
+its CSMS root certificate. For development and testing, make a private CA:
+
+```bash
+venv/bin/python -m edge_router.tls dev-certs                          # config/tls/, for localhost
+venv/bin/python -m edge_router.tls dev-certs --host 192.168.1.20 --host gw.site.local --force
+```
+
+This writes `config/tls/` (git-ignored): `ca.pem` to load into the chargers,
+`server.pem` and `server.key` for the server, and `ca.key`, the CA's private key, which
+can sign certificates the chargers would trust: keep it private. Then set:
+
+```json
+"tls_cert_path": "tls/server.pem",
+"tls_key_path": "tls/server.key"
+```
+
+To run the simulator against it (the server's `host` must be a name or address in the
+certificate):
+
+```bash
+venv/bin/python -m edge_router.sim.chargers --url wss://localhost:9000 \
+    --ca-file config/tls/ca.pem --password-file config/sim_passwords.json
+```
+
+* The server won't start if the certificate or key is missing, unreadable or doesn't
+  match, and warns if the key file can be read by other users.
+* A browser shows a warning for the dashboard unless it trusts the CA. With a
+  development CA, either import `ca.pem` into the browser or accept the warning.
+* Certificates expire (development ones after 825 days). Renew before then: an expired
+  certificate stops every charger from connecting. Restart the server after replacing it.
+* **Still to do:** the dashboard has no login. TLS encrypts it but doesn't control who
+  can view it, so keep its port on a trusted network or behind a login proxy.
 
 ## Sessions
 
@@ -476,6 +530,7 @@ bounds catch cents typed as dollars.
 | `server.meter_sample_interval_s` | 5 | `MeterValueSampleInterval` pushed to chargers (whole seconds, below `stale_after_s`). |
 | `server.session_log_path` | `../data/sessions.jsonl` | Finished-session log (relative to the config file, so `data/sessions.jsonl` in the repository); `null` to disable. |
 | `server.credentials_path` | `credentials.json` | Charger and site-meter password hashes (relative to the config file). `null` turns authentication off, allowed only when `host` is a loopback address. |
+| `server.tls_cert_path` / `tls_key_path` | `null` | TLS certificate and private key, PEM (relative to the config file). Both or neither; required unless `host` is a loopback address. |
 
 ## Codes, standards and policies this design assumes
 

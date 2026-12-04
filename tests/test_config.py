@@ -255,18 +255,49 @@ def test_auth_may_be_off_on_loopback(tmp_path, host):
     assert load_site_config(write(tmp_path, data)).credentials_path is None
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "charger-gw.local"])
+NETWORK_HOSTS = ["0.0.0.0", "::", "192.168.1.20", "charger-gw.local"]
+
+
+@pytest.mark.parametrize("host", NETWORK_HOSTS)
 def test_auth_required_off_loopback(tmp_path, host):
     """A server reachable from the network must authenticate chargers and the meter."""
     data = with_change("server", "credentials_path", None)
-    data["server"]["host"] = host
+    data["server"].update(host=host, tls_cert_path="tls/server.pem", tls_key_path="tls/server.key")
     with pytest.raises(ConfigError, match="credentials_path is required"):
         load_site_config(write(tmp_path, data))
     data["server"]["credentials_path"] = "credentials.json"
     assert load_site_config(write(tmp_path, data)).host == host
 
 
-def test_replace_cannot_turn_auth_off_on_a_network_host(tmp_path):
-    cfg = dataclasses.replace(load_site_config(), host="0.0.0.0")
+@pytest.mark.parametrize("host", NETWORK_HOSTS)
+def test_tls_required_off_loopback(tmp_path, host):
+    """...and encrypt, or the passwords would cross the network in plain text."""
+    data = with_change("server", "host", host)
+    with pytest.raises(ConfigError, match="tls_cert_path and server.tls_key_path are required"):
+        load_site_config(write(tmp_path, data))
+    data["server"].update(tls_cert_path="tls/server.pem", tls_key_path="tls/server.key")
+    cfg = load_site_config(write(tmp_path, data))
+    assert cfg.tls_enabled
+    assert cfg.tls_cert_path == str(tmp_path.resolve() / "tls/server.pem")      # relative to the config
+    assert cfg.tls_key_path == str(tmp_path.resolve() / "tls/server.key")
+
+
+@pytest.mark.parametrize("cert, key", [("server.pem", None), (None, "server.key"), ("", "server.key"),
+                                       ("server.pem", 5)])
+def test_tls_paths_both_or_neither(tmp_path, cert, key):
+    data = copy.deepcopy(RAW)
+    data["server"].update(tls_cert_path=cert, tls_key_path=key)
+    with pytest.raises(ConfigError):
+        load_site_config(write(tmp_path, data))
+
+
+def test_tls_may_be_off_on_loopback():
+    assert not load_site_config().tls_enabled
+
+
+def test_replace_cannot_turn_auth_or_tls_off_on_a_network_host():
+    cfg = dataclasses.replace(load_site_config(), host="0.0.0.0", tls_cert_path="c.pem", tls_key_path="k.pem")
     with pytest.raises(ConfigError, match="credentials_path is required"):
         dataclasses.replace(cfg, credentials_path=None)
+    with pytest.raises(ConfigError, match="are required"):
+        dataclasses.replace(cfg, tls_cert_path=None, tls_key_path=None)

@@ -340,12 +340,16 @@ class DashboardServer:
         await self.tcp_server.wait_closed()
 
 
-async def start_dashboard(cs: server.CentralSystem, host: str, port: int, *, demo=None) -> DashboardServer:
+async def start_dashboard(cs: server.CentralSystem, host: str, port: int, *, demo=None,
+                          ssl_context=None) -> DashboardServer:
+    """ssl_context: from tls.server_context(); the dashboard is then served over https only."""
     alerts = AlertBuffer()
     app = Dashboard(cs, demo=demo, alerts=alerts)      # reads dashboard.html: fails early if missing
     server.log.addHandler(alerts)
     try:
-        tcp_server = await asyncio.start_server(app.handle, host, port, limit=MAX_LINE_BYTES)
+        tcp_server = await asyncio.start_server(
+            app.handle, host, port, limit=MAX_LINE_BYTES, ssl=ssl_context,
+            ssl_handshake_timeout=READ_TIMEOUT_S if ssl_context is not None else None)
     except BaseException:
         server.log.removeHandler(alerts)
         raise

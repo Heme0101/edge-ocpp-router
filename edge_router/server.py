@@ -1310,17 +1310,36 @@ def make_auth_check(authenticator, *, clock=time.monotonic):
     return check
 
 
-async def start_server(cs: CentralSystem, host: str, port: int, *, authenticator=None):
+async def start_server(cs: CentralSystem, host: str, port: int, *, authenticator=None, ssl_context=None):
     """Start listening. Returns the websockets server (use .sockets for the bound port).
 
     authenticator: an auth.Authenticator; every connection must then present valid
-    credentials. None accepts any client (config allows that only on loopback)."""
+    credentials. None accepts any client (config allows that only on loopback).
+    ssl_context: from tls.server_context(); the server then speaks wss:// only. The TLS
+    handshake finishes before the password is sent, so the password is encrypted."""
     from websockets.asyncio.server import serve
 
     connections: dict = {}
     return await serve(lambda ws: handle_connection(cs, connections, ws), host, port,
-                       subprotocols=["ocpp1.6"],
+                       subprotocols=["ocpp1.6"], ssl=ssl_context,
                        process_request=None if authenticator is None else make_auth_check(authenticator))
+
+
+def load_tls(cfg: SiteConfig):
+    """-> ssl.SSLContext, or None when TLS is off. Raises tls.TLSError if the certificate
+    or key is missing, unreadable, or the two don't belong together."""
+    from edge_router import tls
+
+    if not cfg.tls_enabled:
+        log.info("TLS off (server.tls_cert_path is null): unencrypted, which the config allows "
+                 "only while the server listens on loopback")
+        return None
+    context = tls.server_context(cfg.tls_cert_path, cfg.tls_key_path)
+    if tls.key_file_too_open(cfg.tls_key_path):
+        log.warning("TLS private key %s can be read by other users: restrict it with chmod 600",
+                    cfg.tls_key_path)
+    log.info("TLS on (TLS 1.2 or newer), certificate %s", cfg.tls_cert_path)
+    return context
 
 
 def load_authenticator(cfg: SiteConfig):
@@ -1341,14 +1360,16 @@ def load_authenticator(cfg: SiteConfig):
     return authenticator
 
 
-async def main(cfg: SiteConfig, authenticator=None):
+async def main(cfg: SiteConfig, authenticator=None, ssl_context=None):
     from edge_router import dashboard
 
     cs = CentralSystem(cfg)
-    server = await start_server(cs, cfg.host, cfg.port, authenticator=authenticator)
-    log.info("OCPP 1.6J central system listening on ws://%s:%d", cfg.host, cfg.port)
-    web = await dashboard.start_dashboard(cs, cfg.host, cfg.dashboard_port)
-    log.info("dashboard on http://%s:%d (demo controls are off on a live site)", cfg.host, web.port)
+    server = await start_server(cs, cfg.host, cfg.port, authenticator=authenticator, ssl_context=ssl_context)
+    log.info("OCPP 1.6J central system listening on %s://%s:%d",
+             "wss" if ssl_context else "ws", cfg.host, cfg.port)
+    web = await dashboard.start_dashboard(cs, cfg.host, cfg.dashboard_port, ssl_context=ssl_context)
+    log.info("dashboard on %s://%s:%d (demo controls are off on a live site)",
+             "https" if ssl_context else "http", cfg.host, web.port)
     background = [asyncio.create_task(allocation_loop(cs))]
     if cfg.grid_signal_enabled:
         log.info("grid signal poller enabled (stub: no live API is called)")
@@ -1375,12 +1396,17 @@ if __name__ == "__main__":
     except ConfigError as error:
         raise SystemExit(f"config error: {error}")
     from edge_router.auth import CredentialsError
+    from edge_router.tls import TLSError
     try:
         site_authenticator = load_authenticator(site_config)
     except CredentialsError as error:
         raise SystemExit(f"credentials error: {error}\nCreate or fix it with: "
                          f"python -m edge_router.auth add {site_config.site_meter_id} <charger ids...>")
     try:
-        asyncio.run(main(site_config, site_authenticator))
+        site_tls = load_tls(site_config)
+    except TLSError as error:
+        raise SystemExit(f"TLS error: {error}")
+    try:
+        asyncio.run(main(site_config, site_authenticator, site_tls))
     except KeyboardInterrupt:
         pass

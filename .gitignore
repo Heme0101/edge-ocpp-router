@@ -9,3 +9,4 @@ sessions.jsonl
 data/
 config/credentials.json
 config/sim_passwords.json
+config/tls/

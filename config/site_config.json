@@ -51,6 +51,8 @@
     "call_timeout_s": 10.0,
     "meter_sample_interval_s": 5,
     "session_log_path": "../data/sessions.jsonl",
-    "credentials_path": "credentials.json"
+    "credentials_path": "credentials.json",
+    "tls_cert_path": null,
+    "tls_key_path": null
   }
 }
