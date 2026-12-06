@@ -16,7 +16,29 @@
   .margin-zone { background: repeating-linear-gradient(135deg, rgba(245,158,11,.30) 0 6px, rgba(245,158,11,.12) 6px 12px); }
   input[type=range] { accent-color: #38bdf8; }
   .tabular { font-variant-numeric: tabular-nums; }
-  @media (prefers-reduced-motion: reduce) { .flow { animation: none; } }
+  /* pricing + security (hand-written: works without rebuilding Tailwind) */
+  .x-segs { display: inline-flex; flex-wrap: wrap; gap: .25rem; padding: .25rem; border-radius: .75rem; background: #1e293b; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); }
+  .x-seg { border-radius: .5rem; padding: .375rem .75rem; font-size: .8125rem; color: #cbd5e1; transition: background .15s, color .15s; }
+  .x-seg:hover { background: rgba(255,255,255,.06); }
+  .x-seg[aria-pressed="true"] { background: #38bdf8; color: #020617; font-weight: 600; }
+  .x-seg.glut[aria-pressed="true"] { background: #34d399; }
+  .x-seg.spike[aria-pressed="true"] { background: #fb7185; }
+  .x-seg:disabled { opacity: .45; cursor: not-allowed; }
+  #peak-toggle:disabled { opacity: .45; cursor: not-allowed; }
+  .x-btn-rogue { border-radius: .75rem; padding: .5rem 1rem; font-size: .875rem; font-weight: 600; color: #fecdd3; background: rgba(244,63,94,.15); box-shadow: inset 0 0 0 1px rgba(251,113,133,.45); transition: background .15s; }
+  .x-btn-rogue:hover { background: rgba(244,63,94,.28); }
+  .x-btn-rogue:disabled { opacity: .6; cursor: wait; }
+  .x-price { font-size: 2.5rem; line-height: 1.1; }
+  .x-action { display: inline-block; margin-top: .25rem; border-radius: .5rem; padding: .25rem .625rem; font-size: .9rem; font-weight: 700; letter-spacing: .04em; }
+  .x-action.boost { background: rgba(52,211,153,.15); color: #6ee7b7; box-shadow: inset 0 0 0 1px rgba(52,211,153,.4); }
+  .x-action.moderate { background: rgba(56,189,248,.15); color: #7dd3fc; box-shadow: inset 0 0 0 1px rgba(56,189,248,.4); }
+  .x-action.throttle { background: rgba(244,63,94,.15); color: #fda4af; box-shadow: inset 0 0 0 1px rgba(244,63,94,.45); }
+  .x-dot { display: inline-block; width: .5rem; height: .5rem; border-radius: 9999px; margin-right: .375rem; vertical-align: middle; }
+  .x-alarm { border-radius: .75rem; padding: .625rem .75rem; background: rgba(244,63,94,.16); box-shadow: inset 0 0 0 1px rgba(251,113,133,.6); color: #fecdd3; font-size: .8125rem; }
+  .x-flash { animation: x-flash .5s ease-in-out 6; }
+  @keyframes x-flash { 50% { background: rgba(244,63,94,.45); box-shadow: inset 0 0 0 1px #fb7185, 0 0 18px rgba(244,63,94,.55); } }
+  .x-big { font-size: 1.75rem; line-height: 1.1; font-weight: 700; }
+  @media (prefers-reduced-motion: reduce) { .x-flash { animation: none; } }
 </style>
 </head>
 <body class="min-h-screen text-slate-100 antialiased">
@@ -30,6 +52,7 @@
     </div>
     <div class="flex flex-wrap items-center gap-2 text-xs">
       <span id="peak-pill" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">Off-peak</span>
+      <span id="price-pill" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">CAISO —</span>
       <span id="ct-pill" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">CT: waiting</span>
       <span id="conn-pill" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">Connecting…</span>
       <span id="clock" class="tabular text-slate-500"></span>
@@ -53,6 +76,17 @@
         PG&amp;E 4–9 PM Peak Window
       </button>
       <span id="control-error" class="text-xs text-rose-400"></span>
+    </div>
+    <div class="mt-4 flex flex-wrap items-center gap-x-8 gap-y-4 border-t border-white/10 pt-3">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-sm text-slate-300">Pricing mode</span>
+        <div id="mode-segs" class="x-segs" role="group" aria-label="Pricing mode"></div>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-sm text-slate-300">Price scenario</span>
+        <div id="scenario-segs" class="x-segs" role="group" aria-label="Price scenario"></div>
+      </div>
+      <button id="rogue-btn" type="button" class="x-btn-rogue">Test Rogue Charger Intrusion</button>
     </div>
   </section>
 
@@ -153,6 +187,51 @@
     </div>
   </section>
 
+  <!-- Wholesale price + security posture -->
+  <section class="grid gap-5 lg:grid-cols-3">
+    <div class="rounded-2xl bg-slate-900/60 ring-1 ring-white/10 p-4 lg:col-span-2">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold text-slate-300">Wholesale grid price · CAISO real-time LMP</h2>
+        <div class="flex flex-wrap items-center gap-2 text-xs">
+          <span id="price-source" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">—</span>
+          <span id="price-applies" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">—</span>
+        </div>
+      </div>
+      <div class="mt-3 flex flex-wrap items-end gap-x-8 gap-y-3">
+        <div>
+          <p class="text-xs uppercase tracking-wider text-slate-400">Price now</p>
+          <p class="tabular"><span id="price-value" class="x-price font-bold">—</span> <span class="text-sm text-slate-400">/MWh</span></p>
+          <p id="price-sub" class="text-xs text-slate-500"></p>
+        </div>
+        <div>
+          <p class="text-xs uppercase tracking-wider text-slate-400">EV charging response</p>
+          <span id="price-action" class="x-action moderate">—</span>
+          <p id="price-cap" class="mt-1 text-xs text-slate-400 tabular"></p>
+        </div>
+      </div>
+      <svg id="duck" viewBox="0 0 720 170" class="mt-3 w-full" role="img" aria-label="California duck curve: price by hour of day, with the current price marked"></svg>
+      <p id="price-note" class="mt-1 text-[11px] leading-snug text-slate-500"></p>
+    </div>
+
+    <div class="rounded-2xl bg-slate-900/60 ring-1 ring-white/10 p-4 text-sm">
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold text-slate-300">Security posture</h2>
+        <span id="sec-overall" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300 text-xs">—</span>
+      </div>
+      <dl class="mt-3 space-y-3">
+        <div><div class="flex items-center justify-between"><dt class="text-slate-300">Local PKI CA</dt><dd id="sec-tls">—</dd></div><p id="sec-tls-detail" class="text-xs text-slate-500"></p></div>
+        <div><div class="flex items-center justify-between"><dt class="text-slate-300">OCPP Auth</dt><dd id="sec-auth">—</dd></div><p id="sec-auth-detail" class="text-xs text-slate-500"></p></div>
+        <div><div class="flex items-center justify-between"><dt class="text-slate-300">Air-Gapped CSS</dt><dd id="sec-css">—</dd></div><p id="sec-css-detail" class="text-xs text-slate-500"></p></div>
+      </dl>
+      <div class="mt-4 flex items-baseline justify-between border-t border-white/10 pt-3 tabular">
+        <span class="text-slate-400">Intrusions blocked</span>
+        <span><span id="sec-blocked" class="x-big text-rose-300">0</span> <span id="sec-accepted" class="text-xs text-slate-500"></span></span>
+      </div>
+      <div id="sec-alarm" class="x-alarm mt-3 hidden" role="alert"></div>
+      <ul id="sec-refusals" class="mt-2 space-y-1 text-xs"></ul>
+    </div>
+  </section>
+
   <!-- Chargers -->
   <section>
     <div class="mb-3 flex items-baseline justify-between">
@@ -212,7 +291,8 @@ function render(s) {
   $("clock").textContent = new Date(s.time).toLocaleTimeString();
 
   // header pills
-  pill($("peak-pill"), peak.active ? `Peak window ON${peak.override !== null ? " (forced)" : ""} · cap ${fmtKw(peak.budget_cap_kw)}` : `Off-peak${peak.override !== null ? " (forced)" : ""}`, peak.active ? "warn" : "idle");
+  if (s.pricing.applies) pill($("peak-pill"), `PG&E peak windows not applied (CAISO mode)`, "idle");
+  else pill($("peak-pill"), peak.active ? `Peak window ON${peak.override !== null ? " (forced)" : ""} · cap ${fmtKw(peak.budget_cap_kw)}` : `Off-peak${peak.override !== null ? " (forced)" : ""}`, peak.active ? "warn" : "idle");
   const t = s.telemetry;
   if (t.state === "ok") pill($("ct-pill"), `CT live · ${fmtKw(site.site_load_kw)}`, site.over_panel ? "bad" : "ok");
   else if (t.state === "stale") pill($("ct-pill"), `CT stale (${t.age_s ?? "—"} s) · safe floor`, "bad");
@@ -270,13 +350,119 @@ function render(s) {
   // controller panel
   $("c-budget").textContent = fmtKw(site.budget_kw, 3);
   $("c-limits").textContent = fmtKw(site.ev_limit_kw, 3);
-  $("c-cap").textContent = site.cap_source === "peak" ? `peak window, ${fmtKw(site.cap_kw)}` : site.cap_source === "grid" ? `grid signal, ${fmtKw(site.cap_kw)}` : "none";
+  $("c-cap").textContent = site.cap_source === "peak" ? `peak window, ${fmtKw(site.cap_kw)}`
+    : site.cap_source === "grid" ? `grid signal, ${fmtKw(site.cap_kw)}`
+    : site.cap_source === "price" ? `CAISO ${fmtPrice(site.price_usd_per_mwh)}/MWh, ${fmtKw(site.cap_kw)}`
+    : site.price_usd_per_mwh !== null ? `none (CAISO ${fmtPrice(site.price_usd_per_mwh)}/MWh: boost)` : "none";
   $("c-panel").textContent = `${fmtKw(site.panel_limit_kw, 0)} / ${fmtKw(site.continuous_capacity_kw, 0)}`;
   $("c-age").textContent = t.age_s === null ? "—" : `${t.age_s} s (stale after ${t.stale_after_s} s)`;
 
   renderCards(s.chargers, site.max_charger_kw);
   renderAlerts(s.alerts);
-  renderControls(s.demo, peak);
+  renderPricing(s.pricing);
+  renderSecurity(s.security, s.demo);
+  renderControls(s.demo, peak, s.pricing);
+}
+
+// ---- wholesale price ----
+const fmtPrice = (v) => (v === null || v === undefined) ? "—" : `${v < 0 ? "−" : ""}$${Math.abs(v).toFixed(2)}`;
+const ACTIONS = {
+  boost: ["BOOST · solar surplus", "ok"],
+  moderate: ["MODERATE", "info"],
+  throttle: ["THROTTLE · price spike", "bad"],
+};
+const SVGNS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs, text) { const e = document.createElementNS(SVGNS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); if (text !== undefined) e.textContent = text; return e; }
+
+function renderPricing(p) {
+  const head = p.source === "live" ? `CAISO ${fmtPrice(p.usd_per_mwh)}/MWh · live` : p.source === "scenario" ? `CAISO ${fmtPrice(p.usd_per_mwh)}/MWh · scenario` : `CAISO ${fmtPrice(p.usd_per_mwh)}/MWh · offline cache`;
+  pill($("price-pill"), p.applies ? `${head} · ${p.action.toUpperCase()}` : head, p.applies ? ACTIONS[p.action][1] : "idle");
+  pill($("price-source"), p.source === "live" ? `CAISO Live · ${p.node}` : p.source === "scenario" ? `Demo Scenario · ${p.scenario_label}` : "CAISO Offline Cache", p.source === "live" ? "ok" : p.source === "scenario" ? "info" : "warn");
+  pill($("price-applies"), p.applies ? "Controls EV charging" : `Display only · ${p.mode_label} mode`, p.applies ? "ok" : "idle");
+  $("price-value").textContent = fmtPrice(p.usd_per_mwh);
+  $("price-value").style.color = p.action === "boost" ? "#6ee7b7" : p.action === "throttle" ? "#fda4af" : "#e2e8f0";
+  if (p.source === "live") {
+    $("price-sub").textContent = `5-minute real-time interval from ${new Date(p.interval_start).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"})} · fetched ${p.live_age_s ?? "—"} s ago`;
+  } else if (p.source === "scenario") {
+    $("price-sub").textContent = `Fixed demo price: ${p.scenario_label}`;
+  } else {
+    $("price-sub").textContent = p.live_fetch ? "CAISO unreachable (no internet?): built-in duck-curve schedule" : "Live fetch is off (air-gapped): built-in duck-curve schedule";
+  }
+  $("price-sub").title = p.last_error || "";
+  const a = $("price-action");
+  a.className = `x-action ${p.action}`;
+  a.textContent = ACTIONS[p.action][0];
+  const capText = p.cap_kw === null ? "no price cap: EVs may use all the building headroom" : `EV budget capped at ${fmtKw(p.cap_kw)}`;
+  $("price-cap").textContent = p.applies ? capText : `In CAISO mode: ${capText}`;
+  $("price-note").textContent = `Boost at or below ${fmtPrice(p.boost_below)}/MWh, throttle to the ${fmtKw(lastState.peak.budget_cap_kw)} cap at or above ${fmtPrice(p.throttle_above)}/MWh, linear in between. The building limit and NEC safety reserve always apply first. Curve: representative California spring day (offline schedule), not today's prices.`;
+  drawDuck(p);
+}
+
+function drawDuck(p) {
+  const box = $("duck"), X0 = 44, X1 = 708, Y0 = 12, Y1 = 146;
+  const lo = Math.min(-40, ...p.curve, p.usd_per_mwh), hi = Math.max(260, ...p.curve, p.usd_per_mwh);
+  const x = (h) => X0 + (X1 - X0) * h / 24, y = (v) => Y1 - (Y1 - Y0) * (v - lo) / (hi - lo);
+  const nodes = [];
+  // boost / throttle zones
+  nodes.push(svg("rect", {x: X0, y: y(p.boost_below), width: X1 - X0, height: Math.max(0, Y1 - y(p.boost_below)), fill: "rgba(52,211,153,.07)"}));
+  nodes.push(svg("rect", {x: X0, y: Y0, width: X1 - X0, height: Math.max(0, y(p.throttle_above) - Y0), fill: "rgba(244,63,94,.07)"}));
+  for (const [v, color, label] of [[0, "#475569", "$0"], [p.boost_below, "#34d399", `boost ≤ ${fmtPrice(p.boost_below)}`], [p.throttle_above, "#fb7185", `throttle ≥ ${fmtPrice(p.throttle_above)}`]]) {
+    nodes.push(svg("line", {x1: X0, x2: X1, y1: y(v), y2: y(v), stroke: color, "stroke-dasharray": v === 0 ? "" : "4 5", "stroke-opacity": ".8"}));
+    const crowded = v === 0 && [p.boost_below, p.throttle_above].some((t) => Math.abs(y(t) - y(0)) < 12);
+    if (!crowded) nodes.push(svg("text", {x: X0 - 6, y: y(v) + 4, "text-anchor": "end", fill: color, "font-size": "10"}, v === 0 ? "$0" : `$${v}`));
+    if (v !== 0) nodes.push(svg("text", {x: X1 - 4, y: y(v) - 4, "text-anchor": "end", fill: color, "font-size": "10"}, label));
+  }
+  for (const h of [0, 6, 12, 18, 24]) {
+    nodes.push(svg("text", {x: x(h), y: 164, "text-anchor": "middle", fill: "#64748b", "font-size": "10"}, h === 24 ? "24:00" : `${String(h).padStart(2, "0")}:00`));
+  }
+  const pts = p.curve.concat([p.curve[0]]).map((v, h) => `${x(h).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  nodes.push(svg("polyline", {points: pts, fill: "none", stroke: "#38bdf8", "stroke-width": "2.5", "stroke-linejoin": "round", "stroke-opacity": p.source === "offline_cache" ? "1" : ".45"}));
+  const nx = x(p.local_hour), ny = y(p.usd_per_mwh);
+  const dot = p.action === "boost" ? "#34d399" : p.action === "throttle" ? "#fb7185" : "#e2e8f0";
+  nodes.push(svg("line", {x1: nx, x2: nx, y1: Y0, y2: Y1, stroke: "#94a3b8", "stroke-dasharray": "2 4"}));
+  nodes.push(svg("circle", {cx: nx, cy: ny, r: 9, fill: dot, "fill-opacity": ".25"}));
+  nodes.push(svg("circle", {cx: nx, cy: ny, r: 5, fill: dot}));
+  nodes.push(svg("text", {x: Math.min(X1 - 40, Math.max(X0 + 40, nx)), y: ny - 14 < Y0 + 10 ? ny + 24 : ny - 14, "text-anchor": "middle", fill: dot, "font-size": "11", "font-weight": "600"}, `now ${fmtPrice(p.usd_per_mwh)}`));
+  box.replaceChildren(...nodes);
+}
+
+// ---- security posture ----
+function badge(id, text, tone) { const e = $(id); pill(e, text, tone); e.className += " text-xs"; }
+let lastRogueTest = null;
+function renderSecurity(sec, demo) {
+  const versions = Object.entries(sec.tls_versions).map(([v, n]) => `${v.replace("TLSv", "TLS ")} ×${n}`).join(", ");
+  if (sec.tls_enabled) { badge("sec-tls", "Active", "ok"); $("sec-tls-detail").textContent = `Chargers on wss:// · min TLS 1.2${versions ? ` · negotiated ${versions}` : ""}`; }
+  else { badge("sec-tls", "Off", "warn"); $("sec-tls-detail").textContent = demo.enabled ? "Chargers on ws:// (localhost only). Start the demo with --tls to encrypt." : "Chargers on ws:// (allowed on localhost only)"; }
+  if (sec.auth_enabled) { badge("sec-auth", "scrypt Verified", "ok"); $("sec-auth-detail").textContent = `HTTP Basic, scrypt-hashed passwords · ${sec.credential_count} credentials · ${sec.accepted} logins accepted`; }
+  else { badge("sec-auth", "Off", "bad"); $("sec-auth-detail").textContent = "Any program on this machine can connect as a charger"; }
+  const page = sec.page;
+  if (page && page.offline_ready) { badge("sec-css", "Ready", "ok"); $("sec-css-detail").textContent = "Compiled Tailwind embedded in the page · 0 external assets"; }
+  else { badge("sec-css", "Not ready", "bad"); $("sec-css-detail").textContent = page ? `${page.external_assets} external asset(s)${page.embedded_css ? "" : " · CSS not embedded"}` : "unknown"; }
+  const allOk = sec.tls_enabled && sec.auth_enabled && page && page.offline_ready;
+  badge("sec-overall", allOk ? "Hardened" : sec.auth_enabled ? "Partly hardened" : "Exposed", allOk ? "ok" : sec.auth_enabled ? "warn" : "bad");
+  $("sec-blocked").textContent = sec.refused;
+  $("sec-accepted").textContent = `· ${sec.accepted} accepted`;
+
+  const list = $("sec-refusals");
+  list.replaceChildren(...sec.recent_refusals.slice(0, 4).map((r) => {
+    const li = el("li", "flex gap-2 rounded-lg px-2 py-1.5 bg-rose-500/5 text-rose-300");
+    li.append(el("span", "tabular shrink-0 text-slate-500", new Date(r.time).toLocaleTimeString()),
+              el("span", "shrink-0 font-semibold", `${r.status} · ${r.charger_id ?? "(no id)"}`),
+              el("span", "break-words text-slate-400", r.reason));
+    return li;
+  }));
+
+  const t = demo.enabled ? demo.last_rogue_test : null;
+  if (lastRogueTest === null) lastRogueTest = t ? t.test_number : 0;   // don't replay an old test on page load
+  if (t && t.test_number !== lastRogueTest) {
+    lastRogueTest = t.test_number;
+    const alarm = $("sec-alarm");
+    alarm.classList.remove("hidden", "x-flash");
+    void alarm.offsetWidth;                 // restart the animation
+    alarm.classList.add("x-flash");
+    alarm.textContent = t.blocked ? `🛡 BLOCKED · ${t.detail} · rogue charger ${t.charger_id} refused before reaching the controller (${t.elapsed_ms} ms)`
+      : t.blocked === false ? `⚠ NOT BLOCKED · ${t.charger_id} connected without credentials` : `Intrusion test inconclusive · ${t.detail}`;
+  }
 }
 
 // ---- charger cards (keyed: elements are reused, not rebuilt) ----
@@ -362,6 +548,8 @@ function renderCards(chargers, maxKw) {
 
 // ---- alerts ----
 let alertsKey = "";
+const seenAlerts = new Set();
+let firstAlerts = true;
 function renderAlerts(alerts) {
   const key = alerts.length ? `${alerts.length}|${alerts[0].time}|${alerts[0].message}` : "";
   if (key === alertsKey) return;
@@ -370,8 +558,12 @@ function renderAlerts(alerts) {
   list.replaceChildren();
   $("no-alerts").classList.toggle("hidden", alerts.length > 0);
   const tone = { CRITICAL: "text-rose-300 bg-rose-500/10", ERROR: "text-rose-300 bg-rose-500/5", WARNING: "text-amber-200 bg-amber-500/5" };
+  if (firstAlerts) { alerts.forEach((a) => seenAlerts.add(a.time + a.message)); firstAlerts = false; }
   for (const a of alerts) {
-    const li = el("li", `flex gap-3 rounded-lg px-2 py-1.5 ${tone[a.level] || "text-slate-300"}`);
+    const security = a.message.startsWith("SECURITY:");
+    const li = el("li", `flex gap-3 rounded-lg px-2 py-1.5 ${security ? "text-rose-300 bg-rose-500/10" : tone[a.level] || "text-slate-300"}`);
+    if (security && !seenAlerts.has(a.time + a.message)) li.classList.add("x-flash");
+    seenAlerts.add(a.time + a.message);
     li.append(el("span", "tabular shrink-0 text-slate-500", new Date(a.time).toLocaleTimeString()),
               el("span", "shrink-0 w-16 font-semibold", a.level),
               el("span", "break-words", a.message));
@@ -380,9 +572,30 @@ function renderAlerts(alerts) {
 }
 
 // ---- demo controls ----
-function renderControls(demo, peak) {
+function segments(box, items, current, onPick, extraClass) {
+  if (box.childElementCount !== items.length) {
+    box.replaceChildren(...items.map((it) => {
+      const b = el("button", `x-seg ${extraClass ? extraClass(it.id) : ""}`, it.label);
+      b.type = "button"; b.dataset.id = it.id;
+      b.addEventListener("click", () => onPick(it.id));
+      return b;
+    }));
+  }
+  for (const b of box.children) b.setAttribute("aria-pressed", String(b.dataset.id === current));
+}
+
+function renderControls(demo, peak, pricing) {
   $("controls").classList.toggle("hidden", !demo.enabled);
   if (!demo.enabled) return;
+  segments($("mode-segs"), pricing.modes, pricing.mode, (id) => post("/api/demo/pricing-mode", { mode: id }));
+  segments($("scenario-segs"), pricing.scenarios, pricing.scenario, (id) => post("/api/demo/price-scenario", { scenario: id }),
+           (id) => id === "solar_glut" ? "glut" : id === "evening_spike" ? "spike" : "");
+  const peakBtn = $("peak-toggle");
+  peakBtn.disabled = pricing.applies;
+  peakBtn.title = pricing.applies ? "Applies in PG&E Peak TOU mode" : "";
+  const rogue = $("rogue-btn");
+  rogue.disabled = demo.rogue_test_running || rogueBusy;
+  rogue.textContent = demo.rogue_test_running || rogueBusy ? `Attempting ${demo.rogue_charger_id} connection…` : "Test Rogue Charger Intrusion";
   const slider = $("load-slider");
   slider.max = demo.max_base_load_kw;
   if (Date.now() > sliderBusyUntil) {
@@ -417,6 +630,12 @@ $("load-slider").addEventListener("input", (e) => {
 });
 $("spike-btn").addEventListener("click", () => post("/api/demo/spike"));
 $("peak-toggle").addEventListener("click", () => post("/api/demo/toggle-peak"));
+let rogueBusy = false;
+$("rogue-btn").addEventListener("click", async () => {
+  rogueBusy = true;
+  $("rogue-btn").disabled = true;
+  try { await post("/api/demo/rogue-charger"); } finally { rogueBusy = false; }
+});
 
 // ---- polling ----
 let polling = false;

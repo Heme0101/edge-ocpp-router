@@ -65,6 +65,7 @@ edge-ocpp-router/
 │   ├── config.py             config loading and validation
 │   ├── auth.py               charger and site-meter passwords
 │   ├── tls.py                TLS settings and development certificates
+│   ├── pricing.py            CAISO wholesale-price mode and its offline fallback
 │   ├── dashboard.py          JSON API and dashboard HTTP server
 │   ├── static/
 │   │   └── dashboard.html    the dashboard page (Tailwind CSS embedded, works offline)
@@ -90,6 +91,7 @@ edge-ocpp-router/
 | `edge_router/ocpp_meter.py` | Reads `meterValue → sampledValue` (and simple `{"soc": ..}` JSON) into fixed units. |
 | `edge_router/auth.py` | Charger and site-meter passwords (OCPP 1.6 Security Profile 1) and the command to manage them. |
 | `edge_router/tls.py` | TLS for `wss://` and `https://` (Security Profile 2 with `auth.py`), plus development certificates. |
+| `edge_router/pricing.py` | CAISO real-time price mode: live price from CAISO OASIS, the offline duck-curve schedule, demo scenarios, and the price → EV budget policy. |
 | `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
 | `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
 | `edge_router/dashboard.py` / `static/dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
@@ -147,7 +149,9 @@ venv/bin/pytest -q
 ## Live dashboard and interactive demo
 
 ```bash
-venv/bin/python -m edge_router.sim.demo      # then open http://localhost:8000
+venv/bin/python -m edge_router.sim.demo            # then open http://localhost:8000
+venv/bin/python -m edge_router.sim.demo --tls      # chargers on wss:// (needs: python -m edge_router.tls dev-certs, once)
+venv/bin/python -m edge_router.sim.demo --offline  # never fetch the live CAISO price
 ```
 
 The demo runs the real controller, ten simulated chargers and a simulated CT meter in one
@@ -159,10 +163,25 @@ continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and
 * **Demo controls:**
   * the building's non-EV load (0–550 kW)
   * a 150 kW HVAC spike lasting 30 s
-  * the PG&E 4–9 PM peak window, which can be forced on or off
+  * the PG&E 4–9 PM peak window, which can be forced on or off (PG&E mode)
+  * the pricing mode: **PG&E Peak TOU** or **CAISO Real-Time LMP ($/MWh)**
+  * a price scenario: **Live Clock**, **Midday Solar Glut (−$12/MWh)** or
+    **Evening Spike ($240/MWh)**, to show boosting and throttling at any time of day
+    (picking a scenario switches to CAISO mode)
+  * **Test Rogue Charger Intrusion**: a real connection attempt as `CP_99` with no
+    password. The server refuses it with HTTP 401 and the dashboard flashes the result.
 * **Power flow:** grid → main panel → building and EV chargers. A capacity bar shows the
   building load, the EV draw and the 120 kW NEC Safety Reserve against the 600 kW limit.
 * **Estimated savings:** this month and this session, and the peak kW shaved right now.
+* **Wholesale grid price:** the CAISO price now, where it came from (**CAISO Live**,
+  **CAISO Offline Cache** or a demo scenario), the charging response (boost, moderate,
+  throttle) and the duck curve with the current price marked. See "CAISO price mode".
+* **Security posture**, measured rather than assumed:
+  * **Local PKI CA:** TLS on or off, and the TLS versions chargers actually negotiated
+  * **OCPP Auth:** password checking on or off, logins accepted
+  * **Air-Gapped CSS:** the served page embeds its CSS and loads nothing from another host
+  * intrusions blocked (every refused login, even when the log line is throttled) and
+    the latest ones
 * **One card per charger:**
   * SoC
   * priority tier
@@ -175,8 +194,11 @@ continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and
 The demo controls change only the **simulated building**. The controller sees what the
 simulated CT reports, exactly as on a real site. `edge_router.server` serves the same dashboard,
 read-only: on a live site the demo endpoints answer 404, so nothing on the network can
-fake the building load. The page loads Tailwind from its CDN, so the browser needs
-internet access for styling.
+fake the building load. The page embeds its CSS and loads nothing from the internet.
+
+With `--tls`, the chargers and the meter connect over `wss://` using the certificates in
+`config/tls/`; the demo dashboard stays on `http://localhost`, which only this computer can
+reach, so the browser shows no certificate warning.
 
 | Endpoint | Body | |
 |---|---|---|
@@ -185,6 +207,9 @@ internet access for styling.
 | `POST /api/demo/load` | `{"kw": 420}` | Building non-EV load (demo only). |
 | `POST /api/demo/spike` | | 150 kW for 30 s (demo only). |
 | `POST /api/demo/toggle-peak` | none, or `{"active": true\|false\|null}` | Flip, force, or (`null`) follow the schedule (demo only). |
+| `POST /api/demo/pricing-mode` | `{"mode": "pge_tou"}` or `"caiso_lmp"` | Pricing mode (demo only). |
+| `POST /api/demo/price-scenario` | `{"scenario": "live"}`, `"solar_glut"` or `"evening_spike"` | Fixed demo price; any but `live` also selects CAISO mode (demo only). |
+| `POST /api/demo/rogue-charger` | | Connect as `CP_99` without credentials; returns what the server answered (demo only). |
 
 POSTs must be `Content-Type: application/json`. The dashboard has no login (chargers do
 log in; see "Charger authentication"). It is served over HTTPS when TLS is configured
@@ -290,8 +315,10 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
      exporting). Trusting it would hand the EVs the whole panel, so the budget is 0 and a
      CRITICAL alert is logged.
 4. **Caps.** A live grid signal (`grid_signal_cap_kw`, no older than `max_age_s`) caps
-   the budget. Without one (offline), the tariff `peak_windows` apply with
-   `peak_budget_cap_kw`. The lower of the budget and the cap is used.
+   the budget. Without one, in CAISO price mode the wholesale price sets the cap (see
+   "CAISO price mode"); otherwise the tariff `peak_windows` apply with
+   `peak_budget_cap_kw`. The lower of the budget and the cap is used, so a cheap price can
+   never raise the budget above what the building allows.
 5. **Reserved power.** A charger that disconnects mid-session keeps its last limit
    reserved, because its profile is still in force on the charger. That lasts until it
    reconnects or `offline_session_timeout_s` passes. A charger that refused every limit
@@ -375,6 +402,38 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 * **Accepted but ignored.** A charger that accepts a limit but still draws more than it
   10 s later (SAE J1772 gives the car 5 s to follow) is logged as an error once. The site
   stays protected, because its excess shows up in the CT reading as other load.
+
+## CAISO price mode
+
+`pricing.mode: "caiso_lmp"` (or the dashboard's demo switch) makes the EV budget follow
+the CAISO real-time locational marginal price at one pricing node (`pricing.caiso_node`,
+default the NP15 trading hub, which covers PG&E territory), instead of the PG&E peak
+windows:
+
+| Price ($/MWh) | Response | EV budget cap |
+|---|---|---|
+| ≤ `boost_below_usd_per_mwh` (20) | **Boost**: midday solar oversupply | none: all the building headroom |
+| between | **Moderate** | falls linearly from the usable capacity to `peak_budget_cap_kw` |
+| ≥ `throttle_above_usd_per_mwh` (150) | **Throttle**: evening ramp, scarcity | `peak_budget_cap_kw` |
+
+The price only ever lowers the budget: the building load, the NEC safety reserve, the
+stale-telemetry floor and a live grid signal all apply first.
+
+Where the price comes from:
+
+1. **A demo scenario**, when one is selected (demo only).
+2. **CAISO Live:** with `pricing.live_fetch: true`, the latest 5-minute real-time price
+   from CAISO's public OASIS API, every `poll_interval_s` (at least 30 s). The fetch runs
+   in a background thread with a timeout, so a slow network never delays the controller.
+3. **CAISO Offline Cache:** after any failed fetch (no internet, CAISO down, bad data),
+   or when the last live price is older than `max_age_s`, a built-in, representative
+   California duck-curve schedule by time of day. It is not today's real price; it keeps
+   the behaviour sensible (cheap midday, expensive evening) with no internet. The
+   dashboard says which source is in use.
+
+The shipped `site_config.json` keeps PG&E mode with `live_fetch: false`, so a production
+router makes no internet connections unless you turn it on. The demo config fetches live
+prices and falls back on its own when the Wi-Fi is off.
 
 ## Charger authentication
 
@@ -522,6 +581,13 @@ bounds catch cents typed as dollars.
 | `grid_signal.enabled` | false | Run the grid signal poller. |
 | `grid_signal.poll_interval_s` | 60.0 | Seconds between polls. |
 | `grid_signal.max_age_s` | 300.0 | Older signals are ignored (tariff windows apply). |
+| `pricing.mode` | `pge_tou` | `pge_tou`: PG&E peak windows cap the EV budget. `caiso_lmp`: the CAISO real-time price does (see "CAISO price mode"). |
+| `pricing.caiso_node` | `TH_NP15_GEN-APND` | CAISO pricing node (letters, digits, `_`, `-`). |
+| `pricing.live_fetch` | false | Fetch the live price from CAISO OASIS. `false`: never go online; use the built-in schedule. |
+| `pricing.poll_interval_s` | 300.0 | Seconds between fetches (at least 30: CAISO refuses clients that poll too often). |
+| `pricing.max_age_s` | 900.0 | An older live price is replaced by the built-in schedule; above `poll_interval_s`. |
+| `pricing.boost_below_usd_per_mwh` | 20.0 | At or below: no price cap. |
+| `pricing.throttle_above_usd_per_mwh` | 150.0 | At or above: `peak_budget_cap_kw`. Above the boost price. |
 | `server.host` / `server.port` | localhost / 9000 | Where the server listens. |
 | `server.dashboard_port` | 8000 | Dashboard and JSON API (same host); must differ from `port`. |
 | `server.allocation_interval_s` | 2.0 | Seconds between allocation cycles. |

@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from edge_router import gateway
+from edge_router import gateway, pricing
 from edge_router.config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, load_site_config
 from edge_router.ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values, to_number
 
@@ -170,6 +170,52 @@ class Plan:
     in_peak: bool = False                   # a tariff peak window is in effect
 
 
+class SecurityMonitor:
+    """What the connection guard did, for the dashboard's security card: logins accepted
+    and refused, and the TLS versions negotiated. Every refusal is counted here, even when
+    its log line is throttled (see make_auth_check)."""
+
+    RECENT_KEPT = 20
+
+    def __init__(self, *, clock=None):
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self.auth_enabled = False
+        self.credential_count = 0
+        self.tls_enabled = False
+        self.accepted = 0
+        self.refused = 0
+        self.tls_versions: dict[str, int] = {}
+        self.recent_refusals = deque(maxlen=self.RECENT_KEPT)
+
+    def configure(self, authenticator, ssl_context):
+        self.auth_enabled = authenticator is not None
+        self.credential_count = len(authenticator) if authenticator is not None else 0
+        self.tls_enabled = ssl_context is not None
+
+    def record_accepted(self, tls_version: str | None):
+        self.accepted += 1
+        if tls_version:
+            self.tls_versions[tls_version] = self.tls_versions.get(tls_version, 0) + 1
+
+    def record_refused(self, charger_id: str | None, address: str, reason: str):
+        self.refused += 1
+        self.recent_refusals.append({"time": gateway.utc_iso(self._clock()), "charger_id": charger_id,
+                                     "address": address, "reason": reason, "status": 401})
+
+    def snapshot(self) -> dict:
+        return {
+            "auth_enabled": self.auth_enabled,
+            "auth_scheme": "HTTP Basic, scrypt-hashed passwords" if self.auth_enabled else None,
+            "credential_count": self.credential_count,
+            "tls_enabled": self.tls_enabled,
+            "tls_min_version": "TLSv1.2" if self.tls_enabled else None,
+            "tls_versions": dict(sorted(self.tls_versions.items())),
+            "accepted": self.accepted,
+            "refused": self.refused,
+            "recent_refusals": list(reversed(self.recent_refusals)),     # newest first
+        }
+
+
 class CentralSystem:
     def __init__(self, cfg: SiteConfig, *, grid_signal_cap_kw: float | None = None,
                  monotonic=time.monotonic, clock=utc_now):
@@ -193,6 +239,9 @@ class CentralSystem:
         self._started = monotonic()
         self._last_cap_source: str | None = None
         self.peak_override: bool | None = None     # demo: force the peak window on/off
+        self.prices = pricing.PriceFeed(cfg, monotonic=monotonic, clock=clock)
+        self.security = SecurityMonitor(clock=clock)
+        self._last_price_action: str | None = None
         self.last_plan: Plan | None = None
         self.savings = gateway.SavingsTracker(cfg, max_gap_s=max(10.0, 3 * cfg.allocation_interval_s))
         self._handlers = {
@@ -690,7 +739,8 @@ class CentralSystem:
         grid_age = None if self.grid_signal_at is None else now - self.grid_signal_at
         in_peak = self.peak_active(self._clock())
         decision = gateway.decide_ev_budget(cfg, other_load_kw, telemetry_age,
-                                            self.grid_signal_cap_kw, grid_age, self._clock(), in_peak)
+                                            self.grid_signal_cap_kw, grid_age, self._clock(), in_peak,
+                                            self.prices.price_for_budget())
         self._log_budget_transitions(decision)
 
         weights = {key: gateway.session_weight(s.soc, s.kwh_delivered) for key, s in sessions.items()}
@@ -856,9 +906,21 @@ class CentralSystem:
             elif decision.cap_source == "peak":
                 log.info("tariff peak window: EV budget capped at %.1f kW (no live grid signal)",
                          decision.cap_kw)
-            else:
+            elif decision.cap_source is None and decision.price_usd_per_mwh is None:
                 log.info("no grid or peak cap in effect")
             self._last_cap_source = decision.cap_source
+        price = decision.price_usd_per_mwh
+        action = None if price is None or decision.cap_source == "grid" else pricing.price_action(price, cfg)
+        if action != self._last_price_action:
+            if action == "boost":
+                log.info("CAISO price %.2f $/MWh: at or below %.2f, no price cap (boost)",
+                         price, cfg.price_boost_below_usd_per_mwh)
+            elif action == "throttle":
+                log.info("CAISO price %.2f $/MWh: at or above %.2f, EV budget capped at %.1f kW (throttle)",
+                         price, cfg.price_throttle_above_usd_per_mwh, decision.cap_kw)
+            elif action == "moderate":
+                log.info("CAISO price %.2f $/MWh: EV budget capped at %.1f kW", price, decision.cap_kw)
+            self._last_price_action = action
 
     async def run_cycle(self) -> list[asyncio.Task]:
         """Plan, log one summary line, and start pushing limits. Returns the started send
@@ -928,6 +990,10 @@ class CentralSystem:
             head += f" [grid cap {d.cap_kw:.1f} kW]"
         elif d.cap_source == "peak":
             head += f" [peak cap {d.cap_kw:.1f} kW]"
+        elif d.cap_source == "price":
+            head += f" [CAISO {d.price_usd_per_mwh:.2f} $/MWh: cap {d.cap_kw:.1f} kW]"
+        elif d.price_usd_per_mwh is not None:
+            head += f" [CAISO {d.price_usd_per_mwh:.2f} $/MWh: no price cap]"
         if plan.reserved_w:
             head += f" [{plan.reserved_w / 1000:.3f} kW reserved: offline/uncontrolled]"
         now = self._monotonic()
@@ -1213,6 +1279,8 @@ async def handle_connection(cs: CentralSystem, connections: dict, ws):
     async def send(text):
         await ws.send(text)
 
+    ssl_object = ws.transport.get_extra_info("ssl_object") if ws.transport is not None else None
+    cs.security.record_accepted(ssl_object.version() if ssl_object is not None else None)
     previous = connections.get(charger_id)
     connections[charger_id] = ws
     cs.attach(charger_id, send)
@@ -1262,12 +1330,13 @@ AUTH_REALM = "edge-ocpp-router"
 REJECTION_LOG_INTERVAL_S = 60.0     # per client address, so a flood can't bury real alerts
 
 
-def make_auth_check(authenticator, *, clock=time.monotonic):
+def make_auth_check(authenticator, *, clock=time.monotonic, on_refused=None):
     """A websockets process_request hook: OCPP 1.6 Security Profile 1 (HTTP Basic auth).
 
     Runs during the HTTP handshake, before the connection reaches handle_connection, so a
     refused client never touches the CentralSystem and cannot displace a connected charger
-    that uses the same id. The username must be the charge point id in the URL."""
+    that uses the same id. The username must be the charge point id in the URL.
+    on_refused(charger_id, address, reason): called for every refusal (the log is throttled)."""
     from http import HTTPStatus
 
     from websockets.exceptions import InvalidHeader
@@ -1288,6 +1357,11 @@ def make_auth_check(authenticator, *, clock=time.monotonic):
             last_logged[address] = (now, 0)
         else:
             last_logged[address] = (logged_at, since + 1)
+        if on_refused is not None:
+            try:
+                on_refused(charger_id, address, reason)
+            except Exception:           # bookkeeping must never weaken the check
+                log.exception("recording a refused connection failed")
         response = connection.respond(HTTPStatus.UNAUTHORIZED, "Unauthorized\n")
         response.headers["WWW-Authenticate"] = build_www_authenticate_basic(AUTH_REALM)
         return response
@@ -1320,9 +1394,11 @@ async def start_server(cs: CentralSystem, host: str, port: int, *, authenticator
     from websockets.asyncio.server import serve
 
     connections: dict = {}
+    cs.security.configure(authenticator, ssl_context)
+    check = None if authenticator is None else make_auth_check(authenticator,
+                                                               on_refused=cs.security.record_refused)
     return await serve(lambda ws: handle_connection(cs, connections, ws), host, port,
-                       subprotocols=["ocpp1.6"], ssl=ssl_context,
-                       process_request=None if authenticator is None else make_auth_check(authenticator))
+                       subprotocols=["ocpp1.6"], ssl=ssl_context, process_request=check)
 
 
 def load_tls(cfg: SiteConfig):
@@ -1374,6 +1450,11 @@ async def main(cfg: SiteConfig, authenticator=None, ssl_context=None):
     if cfg.grid_signal_enabled:
         log.info("grid signal poller enabled (stub: no live API is called)")
         background.append(asyncio.create_task(grid_signal_poller(cs)))
+    log.info("pricing mode: %s", pricing.MODE_LABELS[cfg.pricing_mode])
+    if cfg.caiso_live_fetch:
+        log.info("CAISO live price: polling node %s every %.0f s (offline: built-in schedule)",
+                 cfg.caiso_node, cfg.caiso_poll_interval_s)
+        background.append(asyncio.create_task(pricing.caiso_poller(cs.prices, wake=cs.wake_now)))
     try:
         await asyncio.gather(*background)
     finally:

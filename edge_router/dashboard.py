@@ -6,6 +6,12 @@
     POST /api/demo/spike                           temporary HVAC spike (demo only)
     POST /api/demo/toggle-peak   {"active": true}  force the peak window; no body = flip,
                                                    null = follow the schedule (demo only)
+    POST /api/demo/pricing-mode  {"mode": "caiso_lmp"}       or "pge_tou" (demo only)
+    POST /api/demo/price-scenario {"scenario": "solar_glut"} "live", "solar_glut" or
+                                                   "evening_spike" (demo only)
+    POST /api/demo/rogue-charger                   try to connect as CP_99 without
+                                                   credentials; reports the server's answer
+                                                   (demo only)
 
 The demo endpoints exist only when a demo controller is attached (sim/demo.py, which runs
 simulated chargers and a simulated CT meter). On a real site they answer 404: nothing on
@@ -13,12 +19,13 @@ the network can change what the controller believes the building draws.
 
 A deliberately small HTTP/1.1 server on asyncio (one request per connection, bounded
 sizes and timeouts), so the router needs no web framework. It is meant for a trusted
-local network: there is no TLS and no login. POSTs must be application/json, which a
-browser will not send cross-site without a CORS preflight this server never approves.
+local network: there is no login. POSTs must be application/json, which a browser will
+not send cross-site without a CORS preflight this server never approves.
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -38,8 +45,22 @@ MAX_LINE_BYTES = 8192
 READ_TIMEOUT_S = 10.0
 TIERS = {3.0: "High", 1.5: "Medium", 0.5: "Low", 0.0: "None"}
 REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
-           411: "Length Required", 413: "Payload Too Large", 415: "Unsupported Media Type",
-           500: "Internal Server Error", 501: "Not Implemented"}
+           409: "Conflict", 411: "Length Required", 413: "Payload Too Large",
+           415: "Unsupported Media Type", 500: "Internal Server Error", 501: "Not Implemented"}
+DEMO_PATHS = ("/api/demo/load", "/api/demo/spike", "/api/demo/toggle-peak", "/api/demo/pricing-mode",
+              "/api/demo/price-scenario", "/api/demo/rogue-charger")
+# Anything the page would load from another host: a script, stylesheet, image or font URL.
+_EXTERNAL_ASSET = re.compile(rb"""\b(?:src|href)\s*=\s*["']?\s*(?:https?:)?//|@import\b|"""
+                             rb"""url\(\s*["']?\s*(?:https?:)?//""", re.I)
+
+
+def page_assets(html: bytes) -> dict:
+    """Does the dashboard page work with no internet? Its CSS must be embedded (the
+    compiled Tailwind output, recognisable by its --tw- variables) and it must load
+    nothing from another host."""
+    external = len(_EXTERNAL_ASSET.findall(html))
+    embedded = b"--tw-" in html
+    return {"embedded_css": embedded, "external_assets": external, "offline_ready": embedded and not external}
 
 
 class AlertBuffer(logging.Handler):
@@ -81,9 +102,10 @@ def priority_tier(session: server.Session) -> dict:
             "basis": "SoC" if session.soc is not None else "kWh delivered"}
 
 
-def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, demo=None) -> dict:
+def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, demo=None,
+                page: dict | None = None) -> dict:
     """Everything the dashboard shows, from the controller's own state. Reads only:
-    it never runs a planning cycle."""
+    it never runs a planning cycle. page: page_assets() of the served page."""
     cfg, plan = cs.cfg, cs.last_plan
     now, wall = cs.monotonic(), cs.wall_clock()
     decision = plan.decision if plan is not None else None
@@ -155,6 +177,7 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
             "reserved_kw": _num(plan.reserved_w / 1000.0) if plan is not None else None,
             "cap_source": decision.cap_source if decision else None,
             "cap_kw": _num(decision.cap_kw) if decision else None,
+            "price_usd_per_mwh": _num(decision.price_usd_per_mwh, 2) if decision else None,
             "over_panel": cs.site_load_kw is not None and cs.site_load_kw > cfg.panel_limit_kw,
         },
         "telemetry": {
@@ -172,6 +195,8 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
             "timezone": cfg.timezone,
         },
         "savings": cs.savings.snapshot(),
+        "pricing": cs.prices.snapshot(),
+        "security": {**cs.security.snapshot(), "page": page},
         "chargers": cards,
         "alerts": alerts.recent() if alerts is not None else [],
         "demo": demo.state() if demo is not None else {"enabled": False},
@@ -186,9 +211,11 @@ class Dashboard:
                  html_path: Path = DASHBOARD_HTML):
         self.cs, self.demo, self.alerts = cs, demo, alerts
         self.html = Path(html_path).read_bytes()
+        self.page = page_assets(self.html)
 
     def respond(self, method: str, path: str, headers: dict, body: bytes):
-        """-> (status, content type, body bytes, extra headers)"""
+        """-> (status, content type, body bytes, extra headers), or for the one request
+        that needs network I/O (/api/demo/rogue-charger) an awaitable of that."""
         if path in ("/", "/index.html"):
             if method != "GET":
                 return _error(405, "use GET", allow="GET")
@@ -196,8 +223,8 @@ class Dashboard:
         if path == "/api/state":
             if method != "GET":
                 return _error(405, "use GET", allow="GET")
-            return _json(200, build_state(self.cs, self.alerts, self.demo))
-        if path in ("/api/demo/load", "/api/demo/spike", "/api/demo/toggle-peak"):
+            return _json(200, build_state(self.cs, self.alerts, self.demo, self.page))
+        if path in DEMO_PATHS:
             if self.demo is None:
                 return _error(404, "demo controls are disabled on a live site (run python -m edge_router.sim.demo)")
             if method != "POST":
@@ -217,6 +244,18 @@ class Dashboard:
                     self.demo.set_base_load(data["kw"])
                 elif path == "/api/demo/spike":
                     self.demo.spike()
+                elif path == "/api/demo/pricing-mode":
+                    if "mode" not in data:
+                        return _error(400, "mode is required")
+                    self.demo.set_pricing_mode(data["mode"])
+                elif path == "/api/demo/price-scenario":
+                    if "scenario" not in data:
+                        return _error(400, "scenario is required")
+                    self.demo.set_scenario(data["scenario"])
+                elif path == "/api/demo/rogue-charger":
+                    if self.demo.rogue_test_running:
+                        return _error(409, "an intrusion test is already running")
+                    return self._rogue_charger()
                 else:
                     if "active" in data:
                         self.demo.set_peak(data["active"])
@@ -226,6 +265,10 @@ class Dashboard:
                 return _error(400, str(error))
             return _json(200, {"ok": True, "demo": self.demo.state()})
         return _error(404, "not found")
+
+    async def _rogue_charger(self):
+        result = await self.demo.test_rogue_charger()
+        return _json(200, {"ok": True, "result": result, "demo": self.demo.state()})
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         try:
@@ -238,6 +281,8 @@ class Dashboard:
             else:
                 try:
                     response = self.respond(*request)
+                    if inspect.isawaitable(response):
+                        response = await response
                 except Exception:
                     server.log.exception("dashboard request failed")
                     response = _error(500, "internal error")

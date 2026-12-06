@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from datetime import datetime, timezone
 
+from edge_router import pricing
 from edge_router.config import SiteConfig
 
 TX_DEFAULT_PROFILE = "TxDefaultProfile"
@@ -250,8 +251,9 @@ def transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, priorit
 class BudgetDecision:
     budget_kw: float            # what the EVs may use in total this cycle
     telemetry_stale: bool       # True: building load unknown, budget held to the safe floor
-    cap_kw: float | None        # grid or tariff cap that applied, if any
-    cap_source: str | None      # "grid", "peak" or None
+    cap_kw: float | None        # grid, price or tariff cap that applied, if any
+    cap_source: str | None      # "grid", "price", "peak" or None
+    price_usd_per_mwh: float | None = None  # CAISO price mode: the price in force
 
 
 def in_peak_window(cfg: SiteConfig, now: datetime) -> bool:
@@ -265,14 +267,16 @@ def in_peak_window(cfg: SiteConfig, now: datetime) -> bool:
 
 def decide_ev_budget(cfg: SiteConfig, building_load_kw, telemetry_age_s,
                      grid_signal_cap_kw, grid_signal_age_s, now: datetime,
-                     peak: bool | None = None) -> BudgetDecision:
+                     peak: bool | None = None, price_usd_per_mwh: float | None = None) -> BudgetDecision:
     """This cycle's total EV budget.
 
     1. Building load: fresh CT reading -> panel limit - load - margin. No reading, or one
        older than stale_after_s -> stale_floor_kw: not 0 W (which can fault EVs) and
        not full power (which can trip breakers).
-    2. Cap: a live grid signal no older than max_age_s wins; without one (offline),
-       the local tariff peak windows apply. The lower of (1) and the cap is used.
+    2. Cap: a live grid signal no older than max_age_s wins. Without one, in CAISO price
+       mode (price_usd_per_mwh given) the wholesale price sets the cap (pricing.py);
+       otherwise the local tariff peak windows apply. The lower of (1) and the cap is
+       used, so a cheap price can never raise the budget above what the building allows.
     peak: whether a tariff peak window is in effect; None = work it out from `now`.
     """
     stale = (building_load_kw is None or telemetry_age_s is None
@@ -282,15 +286,20 @@ def decide_ev_budget(cfg: SiteConfig, building_load_kw, telemetry_age_s,
     grid_ok = (grid_signal_cap_kw is not None and grid_signal_age_s is not None
                and math.isfinite(grid_signal_cap_kw) and grid_signal_cap_kw >= 0.0
                and 0.0 <= grid_signal_age_s <= cfg.grid_signal_max_age_s)
+    price_ok = (price_usd_per_mwh is not None and not isinstance(price_usd_per_mwh, bool)
+                and math.isfinite(price_usd_per_mwh))
     if grid_ok:
         cap_kw, source = grid_signal_cap_kw, "grid"
+    elif price_ok:
+        cap_kw = pricing.price_cap_kw(price_usd_per_mwh, cfg)
+        source = None if cap_kw is None else "price"
     elif (in_peak_window(cfg, now) if peak is None else peak):
         cap_kw, source = cfg.peak_budget_cap_kw, "peak"
     else:
         cap_kw, source = None, None
 
     budget_kw = base_kw if cap_kw is None else min(base_kw, cap_kw)
-    return BudgetDecision(budget_kw, stale, cap_kw, source)
+    return BudgetDecision(budget_kw, stale, cap_kw, source, price_usd_per_mwh if price_ok else None)
 
 
 # ---------------------------------------------------------------- tariff savings

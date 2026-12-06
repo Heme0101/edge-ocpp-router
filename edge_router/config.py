@@ -27,6 +27,8 @@ _SCHEMA = {
     "telemetry": {"stale_after_s", "stale_floor_kw", "ct_accuracy_pct"},
     "tariff": {"peak_windows", "peak_budget_cap_kw"},
     "grid_signal": {"enabled", "poll_interval_s", "max_age_s"},
+    "pricing": {"mode", "caiso_node", "live_fetch", "poll_interval_s", "max_age_s",
+                "boost_below_usd_per_mwh", "throttle_above_usd_per_mwh"},
     "server": {"host", "port", "dashboard_port", "allocation_interval_s", "profile_refresh_s",
                "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path",
                "tls_cert_path", "tls_key_path"},
@@ -42,6 +44,13 @@ MAX_ENERGY_RATE_PER_KWH = 5.0
 _HHMM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 J1772_MIN_CURRENT_A = 6.0       # SAE J1772: the lowest pilot current a charger may offer
 STANDARD_BREAKER_CONTINUOUS = 0.8   # NEC: a standard breaker carries 80 % continuously
+# pricing.mode: what caps the EV budget when no live grid signal does.
+PRICING_MODES = ("pge_tou", "caiso_lmp")   # PG&E peak windows, or the CAISO wholesale price
+# Plausible wholesale prices in $/MWh. CAISO's bid floor is -$150 and FERC's hard offer cap
+# $2,000; anything far outside is a unit mistake or garbled data.
+MIN_PRICE_USD_PER_MWH, MAX_PRICE_USD_PER_MWH = -2000.0, 5000.0
+MIN_CAISO_POLL_S = 30.0             # CAISO OASIS refuses clients that query too often
+_CAISO_NODE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
 
 
 class ConfigError(ValueError):
@@ -106,6 +115,15 @@ class SiteConfig:
     # neither; required unless the server listens on loopback only.
     tls_cert_path: str | None
     tls_key_path: str | None
+    # What caps the EV budget when no live grid signal does (see pricing.py): the PG&E
+    # peak windows ("pge_tou") or the CAISO real-time wholesale price ("caiso_lmp").
+    pricing_mode: str
+    caiso_node: str                     # CAISO pricing node, e.g. TH_NP15_GEN-APND
+    caiso_live_fetch: bool              # False: never go online; use the built-in schedule
+    caiso_poll_interval_s: float
+    caiso_max_age_s: float              # an older live price is replaced by the schedule
+    price_boost_below_usd_per_mwh: float      # at or below: no price cap (charge as fast as allowed)
+    price_throttle_above_usd_per_mwh: float   # at or above: tariff.peak_budget_cap_kw
     # Tariff rates for the savings estimate (None: savings are reported in kW/kWh only).
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
@@ -194,6 +212,25 @@ class SiteConfig:
                               "is not a loopback address: without TLS, charger passwords and site data "
                               "cross the network in plain text")
         self._check_rates()
+        self._check_pricing()
+
+    def _check_pricing(self):
+        if self.pricing_mode not in PRICING_MODES:
+            raise ConfigError(f"pricing.mode must be one of {', '.join(PRICING_MODES)}, "
+                              f"got {self.pricing_mode!r}")
+        if not isinstance(self.caiso_node, str) or not _CAISO_NODE.fullmatch(self.caiso_node):
+            raise ConfigError("pricing.caiso_node must be a CAISO node name (letters, digits, '_' "
+                              f"and '-'), got {self.caiso_node!r}")
+        if not isinstance(self.caiso_live_fetch, bool):
+            raise ConfigError("pricing.live_fetch must be true or false")
+        _check("pricing.poll_interval_s", self.caiso_poll_interval_s, low=MIN_CAISO_POLL_S)
+        # A live price must outlive the gap between two polls, or it would never be used.
+        _check("pricing.max_age_s", self.caiso_max_age_s, low=self.caiso_poll_interval_s,
+               low_inclusive=False)
+        _check("pricing.boost_below_usd_per_mwh", self.price_boost_below_usd_per_mwh,
+               low=MIN_PRICE_USD_PER_MWH, high=MAX_PRICE_USD_PER_MWH)
+        _check("pricing.throttle_above_usd_per_mwh", self.price_throttle_above_usd_per_mwh,
+               low=self.price_boost_below_usd_per_mwh, low_inclusive=False, high=MAX_PRICE_USD_PER_MWH)
 
     @property
     def tls_enabled(self) -> bool:
@@ -300,6 +337,7 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
     site, chargers, telemetry = data["site"], data["chargers"], data["telemetry"]
     service = data["electrical_service"]
     tariff, grid, server = data["tariff"], data["grid_signal"], data["server"]
+    pricing = data["pricing"]
 
     log_path = _relative_to(path, server["session_log_path"])
     credentials_path = _relative_to(path, server["credentials_path"])
@@ -345,6 +383,15 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         credentials_path=credentials_path,
         tls_cert_path=tls_cert_path,
         tls_key_path=tls_key_path,
+        pricing_mode=pricing["mode"],
+        caiso_node=pricing["caiso_node"],
+        caiso_live_fetch=pricing["live_fetch"],
+        caiso_poll_interval_s=_num("pricing.poll_interval_s", pricing["poll_interval_s"]),
+        caiso_max_age_s=_num("pricing.max_age_s", pricing["max_age_s"]),
+        price_boost_below_usd_per_mwh=_num("pricing.boost_below_usd_per_mwh",
+                                           pricing["boost_below_usd_per_mwh"]),
+        price_throttle_above_usd_per_mwh=_num("pricing.throttle_above_usd_per_mwh",
+                                              pricing["throttle_above_usd_per_mwh"]),
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),
