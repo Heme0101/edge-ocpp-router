@@ -12,6 +12,9 @@
     POST /api/demo/rogue-charger                   try to connect as CP_99 without
                                                    credentials; reports the server's answer
                                                    (demo only)
+    POST /api/demo/meter-link    {"connected": false}  cut (or restore) the simulated Shelly's
+                                                   Modbus link to show the safe-throttle
+                                                   fallback (demo only)
 
 The demo endpoints exist only when a demo controller is attached (sim/demo.py, which runs
 simulated chargers and a simulated CT meter). On a real site they answer 404: nothing on
@@ -48,7 +51,7 @@ REASONS = {200: "OK", 400: "Bad Request", 404: "Not Found", 405: "Method Not All
            409: "Conflict", 411: "Length Required", 413: "Payload Too Large",
            415: "Unsupported Media Type", 500: "Internal Server Error", 501: "Not Implemented"}
 DEMO_PATHS = ("/api/demo/load", "/api/demo/spike", "/api/demo/toggle-peak", "/api/demo/pricing-mode",
-              "/api/demo/price-scenario", "/api/demo/rogue-charger")
+              "/api/demo/price-scenario", "/api/demo/rogue-charger", "/api/demo/meter-link")
 # Anything the page would load from another host: a script, stylesheet, image or font URL.
 _EXTERNAL_ASSET = re.compile(rb"""\b(?:src|href)\s*=\s*["']?\s*(?:https?:)?//|@import\b|"""
                              rb"""url\(\s*["']?\s*(?:https?:)?//""", re.I)
@@ -184,8 +187,11 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
             "state": cs.telemetry_state,
             "stale": decision.telemetry_stale if decision else True,
             "age_s": _num(age, 1),
-            "stale_after_s": cfg.telemetry_stale_after_s,
+            "stale_after_s": cfg.ct_stale_after_s,
+            "source": cfg.ct_source,
         },
+        "ct_meter": (cs.ct_meter.snapshot() if cs.ct_meter is not None
+                     else {"enabled": False, "source": cfg.ct_source, "meter_id": cfg.site_meter_id}),
         "peak": {
             "active": cs.peak_active(wall),
             "override": cs.peak_override,
@@ -252,6 +258,10 @@ class Dashboard:
                     if "scenario" not in data:
                         return _error(400, "scenario is required")
                     self.demo.set_scenario(data["scenario"])
+                elif path == "/api/demo/meter-link":
+                    if "connected" not in data:
+                        return _error(400, "connected is required")
+                    self.demo.set_meter_link(data["connected"])
                 elif path == "/api/demo/rogue-charger":
                     if self.demo.rogue_test_running:
                         return _error(409, "an intrusion test is already running")

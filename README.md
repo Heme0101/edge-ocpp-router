@@ -35,7 +35,8 @@ why this router exists: without it, the site would need a bigger service.
 
 ```mermaid
 flowchart LR
-    CT["CT clamp on the main feeder<br/>(SITE_METER, EVs included)"] -- "MeterValues<br/>Power.Active.Import" --> WS
+    SHELLY["Shelly Pro 3EM CTs on the main feeder<br/>(EVs included)"] -- "Modbus TCP :502<br/>input registers 31000+" --> SM["edge_router/shelly_modbus.py<br/>poll every 0.5 s"] --> CS
+    CT["or: OCPP site meter<br/>(SITE_METER)"] -. "MeterValues<br/>Power.Active.Import" .-> WS
     CP1["Charger CP_1"] <-- "OCPP 1.6J / WebSocket" --> WS
     CP2["Charger CP_2"] <-- "OCPP 1.6J / WebSocket" --> WS
     GRID["Grid signal poller<br/>(stub: CAISO / GridStatus)"] -. "grid_signal_cap_kw" .-> CS
@@ -66,11 +67,13 @@ edge-ocpp-router/
 │   ├── auth.py               charger and site-meter passwords
 │   ├── tls.py                TLS settings and development certificates
 │   ├── pricing.py            CAISO wholesale-price mode and its offline fallback
+│   ├── shelly_modbus.py      Shelly Pro 3EM CT meter over Modbus TCP
 │   ├── dashboard.py          JSON API and dashboard HTTP server
 │   ├── static/
 │   │   └── dashboard.html    the dashboard page (Tailwind CSS embedded, works offline)
 │   └── sim/
 │       ├── chargers.py       simulated chargers and CT meter
+│       ├── sim_shelly_modbus.py  simulated Shelly Pro 3EM (Modbus TCP on 127.0.0.1)
 │       └── demo.py           interactive demo entry point
 ├── config/
 │   ├── site_config.json      the real site's configuration
@@ -92,8 +95,10 @@ edge-ocpp-router/
 | `edge_router/auth.py` | Charger and site-meter passwords (OCPP 1.6 Security Profile 1) and the command to manage them. |
 | `edge_router/tls.py` | TLS for `wss://` and `https://` (Security Profile 2 with `auth.py`), plus development certificates. |
 | `edge_router/pricing.py` | CAISO real-time price mode: live price from CAISO OASIS, the offline duck-curve schedule, demo scenarios, and the price → EV budget policy. |
+| `edge_router/shelly_modbus.py` | The main-feeder CT reading from a Shelly Pro 3EM over Modbus TCP: register decoding, the client, the poller and its dashboard status. |
 | `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
 | `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
+| `edge_router/sim/sim_shelly_modbus.py` | A simulated Shelly Pro 3EM serving the meter's Modbus registers on 127.0.0.1:5020. |
 | `edge_router/dashboard.py` / `static/dashboard.html` | JSON API and live web dashboard (asyncio HTTP, no web framework). |
 | `edge_router/sim/demo.py` | One-process interactive demo: controller + simulated site + dashboard with demo controls. |
 
@@ -117,8 +122,10 @@ venv/bin/python -m edge_router.server
 venv/bin/python -m edge_router.sim.chargers --password-file config/sim_passwords.json
 ```
 
-The simulator starts six chargers. They boot, accept the 0 W default for new sessions,
-and their cars plug in at random moments over the first 20 s:
+The simulator starts six chargers and, because `site_config.json` reads the CT from a
+Shelly Pro 3EM on `127.0.0.1`, a simulated Shelly on `127.0.0.1:5020` that the server polls
+over Modbus TCP (see "Shelly Pro 3EM CT meter"). The chargers boot, accept the 0 W default
+for new sessions, and their cars plug in at random moments over the first 20 s:
 
 ```
 [CP_1 | 15.0% SoC] Default limit for new sessions: 0.0 W
@@ -136,9 +143,9 @@ resume.
 Between **16:00 and 21:00 site time** (the PG&E peak window), the budget is capped at
 `peak_budget_cap_kw` (5.0 kW): the three priority cars get 1666 W each and the others wait.
 
-At startup the server logs `waiting for the first CT reading from SITE_METER` (INFO)
-until the simulator connects. It warns only if no reading has arrived after
-`stale_after_s` (15 s), or if readings stop.
+At startup the server logs `waiting for the first CT reading` (INFO) until the meter
+answers. It warns if no reading has arrived after 15 s, and holds the EVs to the safe
+floor as soon as the last reading is older than `ct_meter.stale_after_s` (2 s).
 
 Run the tests (no internet needed; the end-to-end tests use loopback only):
 
@@ -154,8 +161,9 @@ venv/bin/python -m edge_router.sim.demo --tls      # chargers on wss:// (needs: 
 venv/bin/python -m edge_router.sim.demo --offline  # never fetch the live CAISO price
 ```
 
-The demo runs the real controller, ten simulated chargers and a simulated CT meter in one
-process, using `config/site_config.demo.json`. That file describes a mid-size commercial
+The demo runs the real controller, ten simulated chargers and a simulated Shelly Pro 3EM
+CT meter (Modbus TCP on `127.0.0.1:5020`, polled like the real one) in one process, using
+`config/site_config.demo.json`. That file describes a mid-size commercial
 building: 480 V 3-phase, a 1200 A main breaker and a 750 kVA transformer (675 kW
 continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and 48 A /
 208 V chargers (9.984 kW). The page refreshes every second and shows:
@@ -176,6 +184,12 @@ continuous at power factor 0.9), a 600 kW limit with a 120 kW safety margin, and
 * **Wholesale grid price:** the CAISO price now, where it came from (**CAISO Live**,
   **CAISO Offline Cache** or a demo scenario), the charging response (boost, moderate,
   throttle) and the duck curve with the current price marked. See "CAISO price mode".
+* **CT Meter Telemetry (Modbus TCP):** phase A/B/C voltage, current, power and power
+  factor from the Shelly Pro 3EM, the total, the poll latency, the age of the last reading
+  and the poll counts. When readings stop for more than 2 s, the card raises the **NEC
+  625.42 safe-throttle** alarm and the EV budget drops to the safe floor. In the demo,
+  **Cut Modbus link** silences the simulated meter to show this; **Restore Modbus link**
+  brings it back.
 * **Security posture**, measured rather than assumed:
   * **Local PKI CA:** TLS on or off, and the TLS versions chargers actually negotiated
   * **OCPP Auth:** password checking on or off, logins accepted
@@ -210,6 +224,7 @@ reach, so the browser shows no certificate warning.
 | `POST /api/demo/pricing-mode` | `{"mode": "pge_tou"}` or `"caiso_lmp"` | Pricing mode (demo only). |
 | `POST /api/demo/price-scenario` | `{"scenario": "live"}`, `"solar_glut"` or `"evening_spike"` | Fixed demo price; any but `live` also selects CAISO mode (demo only). |
 | `POST /api/demo/rogue-charger` | | Connect as `CP_99` without credentials; returns what the server answered (demo only). |
+| `POST /api/demo/meter-link` | `{"connected": false}` or `true` | Cut or restore the simulated Shelly's Modbus link (demo only). |
 
 POSTs must be `Content-Type: application/json`. The dashboard has no login (chargers do
 log in; see "Charger authentication"). It is served over HTTPS when TLS is configured
@@ -267,10 +282,13 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 | `--noise-pct 2` | Each CT reading varies by up to ±2 % of the base load. |
 | `--arrival-spread 20` | Cars plug in at random times within 20 s of startup (0 = all at once). |
 | `--charger-kw 6.656` | Each charger's hardware rating (defaults from `config/site_config.json`). |
-| `--ct-interval 1` | Seconds between CT readings. |
+| `--ct-interval 1` | Seconds between CT readings (OCPP site meter). |
+| `--ct-source shelly_modbus` | How the CT reading reaches the server (default: `ct_meter.source`). `shelly_modbus` with a loopback `--shelly-ip` runs a simulated Shelly Pro 3EM, fed with the building load plus the cars' draw; with any other address the physical meter measures the site and no meter is simulated. `ocpp` reports as `SITE_METER` over OCPP. |
+| `--shelly-ip 127.0.0.1 --shelly-port 5020` | Where the simulated Shelly listens (defaults from `ct_meter`). |
+| `--phase-voltage 120` | The simulated Shelly's line-to-neutral voltage (default: from the service voltage). |
 | `--reject-tx CP_2` | CP_2 rejects TxProfile, so the server falls back to ChargePointMaxProfile. |
 | `--reject-all CP_2` | CP_2 rejects every profile, so the server sends RemoteStopTransaction and raises a CRITICAL alert. |
-| `--ct-dropout-after 10` | The CT goes silent after 10 s; 15 s later the budget drops to the 2.0 kW floor. |
+| `--ct-dropout-after 10` | The CT goes silent after 10 s; the budget drops to the 2.0 kW floor once the last reading is `stale_after_s` old (2 s for the Shelly, 15 s for an OCPP meter). |
 | `--time-scale 600 --battery-kwh 5` | Speeds up charging to watch cars fill up and taper off. |
 
 ## How a cycle decides power
@@ -435,6 +453,68 @@ The shipped `site_config.json` keeps PG&E mode with `live_fetch: false`, so a pr
 router makes no internet connections unless you turn it on. The demo config fetches live
 prices and falls back on its own when the Wi-Fi is off.
 
+## Shelly Pro 3EM CT meter (Modbus TCP)
+
+With `ct_meter.source: "shelly_modbus"` (the shipped setting), the main-feeder CT reading
+comes from a Shelly Pro 3EM polled over Modbus TCP every `poll_interval_s` (0.5 s),
+instead of from a site meter sending OCPP MeterValues. One source at a time: in this mode
+MeterValues from `SITE_METER` are ignored, with one warning.
+
+**What is read.** Input registers (function code 4) of the meter's EM block, from the
+Shelly API documentation: total active power at 31013 (the CT reading the budget uses),
+total current and apparent power, and per phase A/B/C (31020 / 31040 / 31060) voltage,
+current, active power, apparent power and power factor, plus the meter's error flags.
+Four requests per poll, documented registers only. Two details the documentation leaves
+open are taken from the meter's own answers:
+* **Float word order:** only one order yields a plausible mains voltage, and the meter is
+  powered from phase A, so a working meter always shows one. The first reading decides.
+* **Address base:** 31000 is tried first; if the meter refuses it as an illegal address,
+  the same block is read at 1000 (the numbering in Shelly's own `modbus_cli` example).
+The dashboard shows what was detected ("input regs 31000+ · float32 low word first").
+
+**Safe-throttle (NEC 625.42).** A reading is discarded if it fails a check: a phase
+meter-error flag, a non-finite number, or a voltage, current or power that no real
+service produces. A reply that doesn't match its request (transaction id, protocol,
+function, length) is discarded too, and the connection is dropped. A discarded reading
+counts as no reading. Once the last good reading is older than `stale_after_s` (2 s), the
+EV budget drops to `telemetry.stale_floor_kw`. A timer armed by each reading wakes the
+allocation loop the moment that happens, rather than at the next 2 s cycle. While
+telemetry is stale, cuts are no longer held back as "within CT accuracy": the floor is
+enforced to the watt. Readings that come back restore the normal budget on the next
+cycle.
+
+**Security.** Modbus TCP has no login and no encryption, and the Shelly answers any
+client that reaches port 502. So:
+* `shelly_ip` must be an IP address on a private network, link-local or loopback. Public
+  addresses and host names (DNS would decide which device is trusted) are refused at
+  startup. The client also checks the connected peer is that address.
+* Put the meter and the router on their own VLAN or behind a firewall rule, so nothing
+  else can reach the meter's port 502.
+* The simulator listens on loopback only and accepts connections from an allowlist of
+  source addresses (default: this machine), closing anything else unanswered.
+
+**The simulator.** `python -m edge_router.sim.sim_shelly_modbus` serves the same
+registers on `127.0.0.1:5020` (port 5020, not 502, so no root is needed). It runs a fixed
+load (`--load-kw`, `--noise-pct`) and can go silent with `--dropout-after`. The charger
+simulator and the demo start one by themselves when `shelly_ip` is a loopback address,
+fed with the building load plus what the simulated cars draw.
+
+**Moving to the physical meter.** `ct_meter.port: null` means 5020 on loopback and the
+standard 502 anywhere else, so switching takes one change:
+
+1. On the Shelly, enable the Modbus TCP server (off by default since firmware 2.2.2):
+   `curl -X POST -d '{"id":1,"method":"Modbus.SetConfig","params":{"config":{"enable":true}}}' http://192.168.33.2/rpc`
+2. Give the meter a fixed address (static IP or DHCP reservation).
+3. In `config/site_config.json`, set `ct_meter.shelly_ip` to that address
+   (`"127.0.0.1"` → `"192.168.33.2"`), and restart the server.
+4. Check the dashboard card: **Physical meter · 192.168.33.2:502**, **Live**, three
+   plausible phase voltages, and the detected register base and word order. Unplug the
+   meter's network cable: within about 2 s the card shows the safe-throttle alarm and
+   the EV budget drops to the floor.
+5. The CTs must be on the **main feeder, upstream of the chargers** (see "Assumptions and
+   limits"). Check the CT rating on the clamps: the readings are only good up to that
+   current per phase.
+
 ## Charger authentication
 
 Every charger and the site meter must log in when they connect (OCPP 1.6 Security
@@ -556,7 +636,7 @@ bounds catch cents typed as dollars.
 |---|---|---|
 | `site.panel_limit_kw` | 100.0 | Most the whole site may draw **continuously**. Checked against `electrical_service`. |
 | `site.safety_margin_kw` | 20.0 | Kept free below the limit (usable: 80 kW). At least the largest load step + CT accuracy. |
-| `site.site_meter_id` | `SITE_METER` | Connection id of the main-feeder CT meter. |
+| `site.site_meter_id` | `SITE_METER` | Connection id of the main-feeder CT meter when `ct_meter.source` is `ocpp`. |
 | `site.timezone` | `America/Los_Angeles` | Site time for the peak windows (DST handled). |
 | `electrical_service.voltage_v` / `phases` | 208 / 3 | The service. |
 | `electrical_service.main_breaker_a` | 400 | Main breaker rating. |
@@ -570,7 +650,7 @@ bounds catch cents typed as dollars.
 | `chargers.taper_threshold_w` | 100.0 | Below this measured draw, a car counts as tapered. |
 | `chargers.taper_grace_s` | 30.0 | Ramp-up time before a car can count as tapered. |
 | `chargers.offline_session_timeout_s` | 300.0 | How long an offline charger's limit stays reserved. |
-| `telemetry.stale_after_s` | 15.0 | CT reading age after which the budget drops to the floor. |
+| `telemetry.stale_after_s` | 15.0 | OCPP site meter: CT reading age after which the budget drops to the floor. |
 | `telemetry.stale_floor_kw` | 2.0 | Total EV budget on stale telemetry (~9.6 A at 208 V). |
 | `telemetry.ct_accuracy_pct` | 1.0 | The CT meter's accuracy class. Cuts within it may be held, site-wide (800 W here). |
 | `tariff.peak_windows` | 16:00–21:00 | Daily windows, site time; `end` < `start` wraps past midnight. |
@@ -588,6 +668,13 @@ bounds catch cents typed as dollars.
 | `pricing.max_age_s` | 900.0 | An older live price is replaced by the built-in schedule; above `poll_interval_s`. |
 | `pricing.boost_below_usd_per_mwh` | 20.0 | At or below: no price cap. |
 | `pricing.throttle_above_usd_per_mwh` | 150.0 | At or above: `peak_budget_cap_kw`. Above the boost price. |
+| `ct_meter.source` | `shelly_modbus` | Where the CT reading comes from: `shelly_modbus` (a Shelly Pro 3EM over Modbus TCP) or `ocpp` (MeterValues from `site.site_meter_id`). |
+| `ct_meter.shelly_ip` | `127.0.0.1` | The Shelly's IP address: private, link-local or loopback, never a host name. `127.0.0.1` = the simulator. |
+| `ct_meter.port` | `null` | Modbus TCP port. `null`: 5020 on loopback (the simulator, no root needed), 502 otherwise. |
+| `ct_meter.unit_id` | 1 | Modbus unit id sent with each request. |
+| `ct_meter.poll_interval_s` | 0.5 | Seconds between polls (at least 0.1, below `stale_after_s`). |
+| `ct_meter.timeout_s` | 1.0 | Most one poll may take, connecting included (below `stale_after_s`). |
+| `ct_meter.stale_after_s` | 2.0 | Shelly: reading age after which the EV budget drops to `telemetry.stale_floor_kw` (NEC 625.42 safe-throttle). At most 60. |
 | `server.host` / `server.port` | localhost / 9000 | Where the server listens. |
 | `server.dashboard_port` | 8000 | Dashboard and JSON API (same host); must differ from `port`. |
 | `server.allocation_interval_s` | 2.0 | Seconds between allocation cycles. |
@@ -610,7 +697,9 @@ This is engineering guidance, not legal advice. The authority having jurisdictio
 * **Load management (NEC 625.42, Article 750).** The NEC allows an automatic load
   management system to limit the EV load used in service and feeder calculations. The
   AHJ may require the system to be listed. UL 916 covers energy management equipment,
-  and the chargers themselves are typically listed to UL 2594.
+  and the chargers themselves are typically listed to UL 2594. A load manager that loses
+  its measurement must fail safe: with no CT reading for `ct_meter.stale_after_s` (2 s),
+  this one holds the EVs to `stale_floor_kw` until readings return.
 * **SAE J1772.** The minimum pilot current is 6 A. The config refuses a `min_charger_kw`
   below 6 A at the chargers' voltage. An EV has 5 s to follow a new pilot. That is why
   overdraw is only reported after 10 s, and why the other-loads band (above) stays open

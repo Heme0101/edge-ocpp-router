@@ -22,8 +22,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from edge_router import gateway, pricing
-from edge_router.config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, load_site_config
+from edge_router import gateway, pricing, shelly_modbus
+from edge_router.config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, is_loopback_host, load_site_config
 from edge_router.ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values, to_number
 
 log = logging.getLogger("edge_ocpp_router")
@@ -38,6 +38,7 @@ COMPLETED_SESSIONS_KEPT = 1000
 HISTORY_KEPT = 64                           # per car: recent power readings / accepted limits
 J1772_RESPONSE_S = 5.0                      # SAE J1772 gives an EV 5 s to follow a new pilot
 OVERDRAW_SETTLE_S = 10.0                    # report overdraw only after twice that
+STALE_WATCHDOG_SLACK_S = 0.05               # wake just after a CT reading turns stale
 
 
 class OcppError(Exception):
@@ -243,6 +244,11 @@ class CentralSystem:
         self.security = SecurityMonitor(clock=clock)
         self._last_price_action: str | None = None
         self.last_plan: Plan | None = None
+        # Shelly Pro 3EM over Modbus TCP (ct_meter.source = "shelly_modbus"), else None.
+        self.ct_meter = (shelly_modbus.CtMeterMonitor(cfg, monotonic=monotonic)
+                         if cfg.ct_source == "shelly_modbus" else None)
+        self._stale_watchdog: asyncio.TimerHandle | None = None
+        self._ignoring_ocpp_meter = False
         self.savings = gateway.SavingsTracker(cfg, max_gap_s=max(10.0, 3 * cfg.allocation_interval_s))
         self._handlers = {
             "BootNotification": self._on_boot,
@@ -517,10 +523,50 @@ class CentralSystem:
     # ---------------------------------------------------------------- readings and sessions
 
     def _record_site_load(self, reading: MeterReading):
+        if self.cfg.ct_source != "ocpp":
+            # One source of truth: two meters disagreeing would make the load jump.
+            if not self._ignoring_ocpp_meter:
+                log.warning("%s sent MeterValues, but the CT reading comes from %s (ct_meter.source "
+                            "is %s): ignored", self.cfg.site_meter_id, self.cfg.ct_meter_label,
+                            self.cfg.ct_source)
+                self._ignoring_ocpp_meter = True
+            return
         if reading.power_w is None:
             log.warning("site meter sent MeterValues without a readable Power.Active.Import; ignored")
             return
-        self.site_load_kw = reading.power_w / 1000.0
+        self._set_site_load_kw(reading.power_w / 1000.0)
+
+    def record_ct_meter_reading(self, reading: shelly_modbus.ShellyReading, latency_s: float, *,
+                                base: int | None = None, low_word_first: bool | None = None):
+        """A checked reading from the Shelly Pro 3EM (see shelly_modbus.ct_meter_poller)."""
+        if self.ct_meter is None:
+            raise RuntimeError("ct_meter.source is not shelly_modbus")
+        self.ct_meter.record_reading(reading, latency_s, base=base, low_word_first=low_word_first)
+        self._set_site_load_kw(reading.total_power_w / 1000.0)
+        self._arm_stale_watchdog()
+
+    def record_ct_meter_failure(self, error: BaseException):
+        """A Modbus poll that produced no usable reading. Changes nothing else: the last
+        good reading simply ages, and the safe floor applies once it is stale."""
+        if self.ct_meter is None:
+            raise RuntimeError("ct_meter.source is not shelly_modbus")
+        self.ct_meter.record_failure(error)
+
+    def _arm_stale_watchdog(self):
+        """Run an allocation cycle the moment this reading turns stale, so the safe floor
+        (NEC 625.42 safe-throttle) applies ct_stale_after_s after the last reading, not up
+        to one allocation interval later."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return                          # no event loop (synchronous tests): nothing to wake
+        if self._stale_watchdog is not None:
+            self._stale_watchdog.cancel()
+        self._stale_watchdog = loop.call_later(self.cfg.ct_stale_after_s + STALE_WATCHDOG_SLACK_S,
+                                               self.wake_now)
+
+    def _set_site_load_kw(self, kw: float):
+        self.site_load_kw = kw
         self.last_meter_timestamp = self._monotonic()
         # Alerts are raised once per episode, not on every reading.
         over_panel = self.site_load_kw > self.cfg.panel_limit_kw
@@ -731,7 +777,7 @@ class CentralSystem:
             # return 0 (see the alert in _record_site_load).
             other_load_kw, self._other_load_prev = self.site_load_kw, None
         elif self.site_load_kw is not None:
-            if telemetry_age is not None and telemetry_age > cfg.telemetry_stale_after_s:
+            if telemetry_age is not None and telemetry_age > cfg.ct_stale_after_s:
                 self._other_load_prev = None        # start afresh once readings return
             other_load_kw = gateway.estimate_other_load_kw(self.site_load_kw, ev_low_kw, ev_high_kw,
                                                            self._other_load_prev)
@@ -755,8 +801,10 @@ class CentralSystem:
         send_w = gateway.transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, weights,
                                                 gateway.watts_ceil(cfg.min_charger_kw))
         accepted_w = {key: s.accepted_w for key, s in sessions.items()}
-        send_w = gateway.hold_small_cuts(send_w, committed_w, accepted_w,
-                                         gateway.watts_floor(cfg.ct_tolerance_kw))
+        # Holding a cut within the CT's accuracy only makes sense against a CT reading:
+        # on stale telemetry the safe floor is enforced to the watt.
+        tolerance_w = 0 if decision.telemetry_stale else gateway.watts_floor(cfg.ct_tolerance_kw)
+        send_w = gateway.hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w)
         return Plan(decision, self.site_load_kw, other_load_kw, reserved_w, targets_w, send_w,
                     sessions, tapered, in_peak)
 
@@ -882,19 +930,26 @@ class CentralSystem:
             state = "waiting"               # just started: normal, the meter connects shortly
         else:
             state = "missing"               # never heard from the meter
+        modbus = cfg.ct_source == "shelly_modbus"
         if state != self._telemetry_state:
             if state == "waiting":
                 log.info("waiting for the first CT reading from %s; EV budget held at the %.1f kW "
-                         "safe floor until it arrives", cfg.site_meter_id, cfg.stale_floor_kw)
+                         "safe floor until it arrives", cfg.ct_meter_label, cfg.stale_floor_kw)
             elif state == "missing":
-                log.warning("no CT reading from %s in the %.0f s since startup (is the site meter "
-                            "connected?); EV budget held at the %.1f kW safe floor",
-                            cfg.site_meter_id, now - self._started, cfg.stale_floor_kw)
+                log.warning("no CT reading from %s in the %.0f s since startup (is the %s?); EV budget "
+                            "held at the %.1f kW safe floor", cfg.ct_meter_label, now - self._started,
+                            "meter reachable and Modbus TCP enabled on it" if modbus else "site meter connected",
+                            cfg.stale_floor_kw)
+            elif state == "stale" and modbus:
+                log.warning("NEC 625.42 safe-throttle: no Modbus reading from %s for %.2f s (limit %g s); "
+                            "EV budget held at the %.1f kW safe floor until readings return",
+                            cfg.ct_meter_label, now - self.last_meter_timestamp, cfg.ct_stale_after_s,
+                            cfg.stale_floor_kw)
             elif state == "stale":
                 log.warning("CT telemetry is stale: the last reading from %s is %.0f s old "
                             "(limit %.0f s); EV budget held at the %.1f kW safe floor",
-                            cfg.site_meter_id, now - self.last_meter_timestamp,
-                            cfg.telemetry_stale_after_s, cfg.stale_floor_kw)
+                            cfg.ct_meter_label, now - self.last_meter_timestamp,
+                            cfg.ct_stale_after_s, cfg.stale_floor_kw)
             elif self._telemetry_state == "stale":
                 log.info("CT telemetry restored (%.1f kW)", self.site_load_kw)
             elif self._telemetry_state in ("waiting", "missing"):
@@ -982,7 +1037,8 @@ class CentralSystem:
     def _summary(self, plan: Plan) -> str:
         d = plan.decision
         if d.telemetry_stale:
-            head = f"EV budget {d.budget_kw:.3f} kW [STALE CT telemetry: safe floor]"
+            head = (f"EV budget {d.budget_kw:.3f} kW [STALE CT telemetry: "
+                    f"{'NEC 625.42 ' if self.cfg.ct_source == 'shelly_modbus' else ''}safe floor]")
         else:
             head = (f"EV budget {d.budget_kw:.3f} kW [site {plan.site_load_kw:.1f} kW, "
                     f"other loads {plan.other_load_kw:.1f} kW]")
@@ -1429,7 +1485,7 @@ def load_authenticator(cfg: SiteConfig):
         return None
     authenticator = auth.Authenticator.from_file(cfg.credentials_path)
     log.info("charger authentication on: %d id(s) in %s", len(authenticator), cfg.credentials_path)
-    if cfg.site_meter_id not in authenticator:
+    if cfg.ct_source == "ocpp" and cfg.site_meter_id not in authenticator:
         log.warning("%s has no credentials: it will be refused, so the EV budget stays at the "
                     "%.1f kW safe floor. Add it with: python -m edge_router.auth add %s",
                     cfg.site_meter_id, cfg.stale_floor_kw, cfg.site_meter_id)
@@ -1447,6 +1503,16 @@ async def main(cfg: SiteConfig, authenticator=None, ssl_context=None):
     log.info("dashboard on %s://%s:%d (demo controls are off on a live site)",
              "https" if ssl_context else "http", cfg.host, web.port)
     background = [asyncio.create_task(allocation_loop(cs))]
+    if cfg.ct_source == "shelly_modbus":
+        log.info("CT meter: %s over Modbus TCP (unit %d), polled every %g s; NEC 625.42 safe-throttle "
+                 "to %.1f kW if no reading arrives for %g s%s", cfg.ct_meter_label, cfg.shelly_unit_id,
+                 cfg.ct_poll_interval_s, cfg.stale_floor_kw, cfg.ct_stale_after_s,
+                 " (loopback: the simulator, python -m edge_router.sim.sim_shelly_modbus)"
+                 if is_loopback_host(cfg.shelly_ip) else "")
+        background.append(asyncio.create_task(shelly_modbus.ct_meter_poller(
+            cs, shelly_modbus.ShellyModbusClient.from_config(cfg))))
+    else:
+        log.info("CT meter: %s over OCPP MeterValues", cfg.site_meter_id)
     if cfg.grid_signal_enabled:
         log.info("grid signal poller enabled (stub: no live API is called)")
         background.append(asyncio.create_task(grid_signal_poller(cs)))

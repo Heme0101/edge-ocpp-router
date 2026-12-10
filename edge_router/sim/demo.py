@@ -15,6 +15,12 @@ They also switch the pricing mode (PG&E peak windows or the CAISO wholesale pric
 pick a fixed price scenario, and run an intrusion test: a real connection attempt as a
 charger with no credentials, which the server must refuse with HTTP 401.
 
+The CT reading comes the way ct_meter in the config says. The demo config reads a Shelly
+Pro 3EM over Modbus TCP on 127.0.0.1, so the demo runs a simulated one there (port 5020)
+and the controller polls it like the physical meter; "Cut Modbus link" stops its answers
+to show the safe-throttle fallback. With ct_meter.source "ocpp" the simulated meter
+reports over OCPP instead.
+
 The default site (site_config.demo.json) is a mid-size commercial building: 480 V
 3-phase, 1200 A main breaker, 750 kVA transformer (675 kW continuous at power factor
 0.9), a 600 kW limit with a 120 kW safety margin, and ten 48 A / 208 V chargers.
@@ -31,9 +37,10 @@ import time
 from websockets.asyncio.client import connect
 from websockets.exceptions import InvalidHandshake, InvalidStatus
 
-from edge_router import auth, dashboard, gateway, pricing, server, tls
-from edge_router.config import CONFIG_DIR, DEMO_CONFIG_PATH, ConfigError, load_site_config
+from edge_router import auth, dashboard, gateway, pricing, server, shelly_modbus, tls
+from edge_router.config import CONFIG_DIR, DEMO_CONFIG_PATH, ConfigError, is_loopback_host, load_site_config
 from edge_router.sim.chargers import SimCharger, SimSiteMeter, parse_cars, tls_args
+from edge_router.sim.sim_shelly_modbus import SimShellyPro3EM, phase_voltage_v
 
 DEFAULT_CARS = "CP_1:12,CP_2:25,CP_3:38,CP_4:47,CP_5:none,CP_6:58,CP_7:66,CP_8:74,CP_9:83,CP_10:none"
 ROGUE_CHARGER_ID = "CP_99"
@@ -45,8 +52,9 @@ class DemoController:
     """What the dashboard's demo controls act on: the simulated meter and the peak window."""
 
     def __init__(self, cs: server.CentralSystem, meter: SimSiteMeter, *, max_base_load_kw=550.0,
-                 spike_kw=150.0, spike_s=30.0, ocpp_url=None, client_ssl=None):
+                 spike_kw=150.0, spike_s=30.0, ocpp_url=None, client_ssl=None, shelly_sim=None):
         self.cs, self.meter = cs, meter
+        self.shelly_sim = shelly_sim        # SimShellyPro3EM, or None (OCPP meter / physical Shelly)
         self.max_base_load_kw, self.spike_kw, self.spike_s = max_base_load_kw, spike_kw, spike_s
         self.ocpp_url, self.client_ssl = ocpp_url, client_ssl   # for the intrusion test
         self.rogue_test_running = False
@@ -88,6 +96,22 @@ class DemoController:
         if scenario != "live":
             self.cs.prices.set_mode("caiso_lmp")
         self.cs.wake_now()
+
+    def set_meter_link(self, connected):
+        """Cut (False) or restore (True) the simulated Shelly's Modbus link. Cut, the
+        controller stops receiving readings and, ct_meter.stale_after_s later, holds
+        the EVs to the safe floor."""
+        if not isinstance(connected, bool):
+            raise ValueError("connected must be true or false")
+        if self.shelly_sim is None:
+            raise ValueError("no simulated Modbus meter in this demo (ct_meter.source is not shelly_modbus "
+                             "on 127.0.0.1)")
+        if connected:
+            self.shelly_sim.resume()
+        else:
+            self.shelly_sim.pause()
+        server.log.warning("demo: Modbus link to the simulated Shelly Pro 3EM %s",
+                           "restored" if connected else "cut: no more CT readings")
 
     async def test_rogue_charger(self, charger_id=ROGUE_CHARGER_ID) -> dict:
         """Connect to the real OCPP server as `charger_id` with no credentials, exactly as
@@ -139,6 +163,8 @@ class DemoController:
             "rogue_charger_id": ROGUE_CHARGER_ID,
             "rogue_test_running": self.rogue_test_running,
             "last_rogue_test": self.last_rogue_test,
+            "meter_link": {"available": self.shelly_sim is not None,
+                           "connected": self.shelly_sim is not None and not self.shelly_sim.paused},
         }
 
 
@@ -183,14 +209,36 @@ async def run(cfg, args):
     meter = SimSiteMeter(cfg.site_meter_id, args.base_load_kw, chargers=chargers, interval_s=1.0,
                          noise_pct=args.noise_pct, password=passwords[cfg.site_meter_id],
                          ssl_context=client_ssl)
+    shelly_sim = shelly_server = None
+    ct_tasks = []
+    if cfg.ct_source == "shelly_modbus":
+        port = cfg.ct_meter_port
+        if is_loopback_host(cfg.shelly_ip):
+            shelly_sim = SimShellyPro3EM(meter.sample_kw, phase_voltage_v=phase_voltage_v(cfg))
+            try:
+                shelly_server = await shelly_sim.start(cfg.shelly_ip, port)
+            except OSError as error:
+                raise SystemExit(f"cannot start the simulated Shelly Pro 3EM on {cfg.shelly_ip}:{port}: {error} "
+                                 f"(is another simulator using the port?)")
+            port = shelly_server.sockets[0].getsockname()[1]
+            ct_text = f"simulated Shelly Pro 3EM, Modbus TCP {cfg.shelly_ip}:{port}"
+        else:
+            ct_text = f"physical Shelly Pro 3EM, Modbus TCP {cfg.shelly_ip}:{port}"
+        ct_tasks.append(shelly_modbus.ct_meter_poller(cs, shelly_modbus.ShellyModbusClient.from_config(cfg, port)))
+    else:
+        ct_text = f"simulated site meter {cfg.site_meter_id} over OCPP"
+        ct_tasks.append(meter.run(url))
     demo = DemoController(cs, meter, max_base_load_kw=args.max_base_load_kw,
-                          spike_kw=args.spike_kw, spike_s=args.spike_s, ocpp_url=url, client_ssl=client_ssl)
+                          spike_kw=args.spike_kw, spike_s=args.spike_s, ocpp_url=url, client_ssl=client_ssl,
+                          shelly_sim=shelly_sim)
     # The dashboard stays on http://localhost: it is only reachable from this machine,
     # and a browser would warn about the private development CA.
     web = await dashboard.start_dashboard(cs, cfg.host, cfg.dashboard_port, demo=demo)
     print(f"Dashboard: http://{cfg.host}:{web.port}   (Ctrl+C to stop)", flush=True)
     print(f"Chargers connect to {url} ({'TLS, ' if server_ssl else 'no TLS, '}password required)", flush=True)
-    tasks = [asyncio.create_task(server.allocation_loop(cs)), asyncio.create_task(meter.run(url))]
+    print(f"CT meter: {ct_text}", flush=True)
+    tasks = [asyncio.create_task(server.allocation_loop(cs))]
+    tasks += [asyncio.create_task(task) for task in ct_tasks]
     tasks += [asyncio.create_task(charger.run(url)) for charger in chargers]
     if cfg.caiso_live_fetch:
         tasks.append(asyncio.create_task(pricing.caiso_poller(cs.prices, wake=cs.wake_now)))
@@ -203,6 +251,9 @@ async def run(cfg, args):
         await web.close()
         ws_server.close()
         await ws_server.wait_closed()
+        if shelly_server is not None:
+            shelly_server.close()
+            await shelly_server.wait_closed()
         cs.close_all_sessions("DemoStopped")
 
 

@@ -16,7 +16,9 @@ def cfg():
     (which describes one real installation and may change): a large commercial service,
     480 V 3-phase, 1600 A main breaker, 1000 kVA transformer -> 958 kW continuous at PF
     0.9; limit 600 kW with a 120 kW margin; 48 A chargers at 240 V capped at 10 kW.
-    CT accuracy 0 % here, so every cut is sent (tests of holding small cuts set it)."""
+    CT accuracy 0 % here, so every cut is sent (tests of holding small cuts set it).
+    The CT reading arrives as OCPP MeterValues from SITE_METER (tests of the Shelly
+    Pro 3EM on Modbus TCP switch ct_source)."""
     return dataclasses.replace(
         load_site_config(),
         panel_limit_kw=600.0, safety_margin_kw=120.0,
@@ -27,4 +29,4 @@ def cfg():
         taper_threshold_w=100.0, taper_grace_s=30.0, offline_session_timeout_s=300.0,
         telemetry_stale_after_s=15.0, stale_floor_kw=2.0, ct_accuracy_pct=0.0,
         peak_budget_cap_kw=5.0,
-        session_log_path=None)
+        session_log_path=None, ct_source="ocpp")

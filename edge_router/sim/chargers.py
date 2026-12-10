@@ -19,8 +19,9 @@ from websockets.headers import build_authorization_basic
 
 from edge_router.auth import CredentialsError, load_password_file
 from edge_router.tls import TLSError, client_context
-from edge_router.config import DEFAULT_CONFIG_PATH, load_site_config
+from edge_router.config import DEFAULT_CONFIG_PATH, is_loopback_host, load_site_config
 from edge_router.gateway import CHARGE_POINT_MAX_PROFILE, TX_DEFAULT_PROFILE, TX_PROFILE
+from edge_router.sim.sim_shelly_modbus import SimShellyPro3EM, phase_voltage_v, serve
 
 TICK_S = 0.5                        # physics step (real seconds)
 
@@ -288,6 +289,11 @@ class SimSiteMeter:
     def total_kw(self):
         return self.other_kw() + sum(charger.power_w() for charger in self.chargers) / 1000.0
 
+    def sample_kw(self):
+        """A new reading of the whole site (fresh random variation): what the CT reports."""
+        self._noise_kw = self._rng.uniform(-1.0, 1.0) * self.noise_pct / 100 * self.load_kw
+        return self.total_kw()
+
     async def run(self, url):
         async with connect(f"{url}/{self.meter_id}", subprotocols=["ocpp1.6"], **tls_args(url, self.ssl_context),
                            additional_headers=auth_headers(self.meter_id, self.password)) as ws:
@@ -304,10 +310,9 @@ class SimSiteMeter:
                             print(f"[{self.meter_id}] CT telemetry dropout: no more readings", flush=True)
                         await receiver
                         return
-                    self._noise_kw = self._rng.uniform(-1.0, 1.0) * self.noise_pct / 100 * self.load_kw
                     await client.call("MeterValues", {"connectorId": 0, "meterValue": [{
                         "timestamp": now_iso(),
-                        "sampledValue": [{"value": f"{self.total_kw():.3f}",
+                        "sampledValue": [{"value": f"{self.sample_kw():.3f}",
                                           "measurand": "Power.Active.Import", "unit": "kW"}]}]})
                     await asyncio.sleep(self.interval_s)
             finally:
@@ -370,7 +375,17 @@ async def main(args):
                          interval_s=args.ct_interval, dropout_after_s=args.ct_dropout_after,
                          hvac_kw=args.hvac_kw, hvac_period_s=args.hvac_period, noise_pct=args.noise_pct,
                          password=passwords.get(args.site_meter_id), ssl_context=ssl_context)
-    await asyncio.gather(meter.run(url), *(charger.run(url) for charger in chargers))
+    if args.ct_source == "ocpp":
+        ct = [meter.run(url)]
+    elif is_loopback_host(args.shelly_ip):
+        # The simulated Shelly measures the whole site: the building plus the simulated cars.
+        sim = SimShellyPro3EM(meter.sample_kw, phase_voltage_v=args.phase_voltage)
+        ct = [serve(sim, args.shelly_ip, args.shelly_port, dropout_after_s=args.ct_dropout_after)]
+    else:
+        print(f"CT: the physical Shelly Pro 3EM at {args.shelly_ip} measures the site; "
+              f"no simulated meter", flush=True)
+        ct = []
+    await asyncio.gather(*ct, *(charger.run(url) for charger in chargers))
 
 
 if __name__ == "__main__":
@@ -393,7 +408,16 @@ if __name__ == "__main__":
     parser.add_argument("--charger-voltage", type=float, default=cfg.charger_voltage_v)
     parser.add_argument("--arrival-spread", type=float, default=20.0,
                         help="cars plug in at random times within this many seconds of startup")
-    parser.add_argument("--ct-interval", type=float, default=1.0, help="seconds between CT readings")
+    parser.add_argument("--ct-interval", type=float, default=1.0,
+                        help="seconds between CT readings (OCPP site meter)")
+    parser.add_argument("--ct-source", choices=["ocpp", "shelly_modbus"], default=cfg.ct_source,
+                        help="how the CT reading reaches the router (default: ct_meter.source in "
+                             "site_config.json). shelly_modbus on a loopback shelly_ip runs a simulated "
+                             "Shelly Pro 3EM; on any other address the physical meter is used")
+    parser.add_argument("--shelly-ip", default=cfg.shelly_ip)
+    parser.add_argument("--shelly-port", type=int, default=cfg.ct_meter_port)
+    parser.add_argument("--phase-voltage", type=float, default=phase_voltage_v(cfg),
+                        help="simulated Shelly: line-to-neutral volts")
     parser.add_argument("--site-meter-id", default=cfg.site_meter_id)
     parser.add_argument("--battery-kwh", type=float, default=60.0)
     parser.add_argument("--car-max-kw", type=float, default=11.5, help="the car's own onboard limit")
@@ -407,7 +431,7 @@ if __name__ == "__main__":
     parser.add_argument("--reject-all", nargs="*", default=[], metavar="ID",
                         help="these chargers reject every profile (triggers RemoteStopTransaction)")
     parser.add_argument("--ct-dropout-after", type=float, default=None, metavar="SECONDS",
-                        help="stop the CT meter's readings after this long")
+                        help="stop the CT meter's readings after this long (OCPP meter or simulated Shelly)")
     parser.add_argument("--ca-file", metavar="PATH",
                         help="for wss:// URLs: the CA certificate to trust, e.g. config/tls/ca.pem "
                              "(default: the system's CAs)")

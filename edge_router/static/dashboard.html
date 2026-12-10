@@ -38,6 +38,13 @@
   .x-flash { animation: x-flash .5s ease-in-out 6; }
   @keyframes x-flash { 50% { background: rgba(244,63,94,.45); box-shadow: inset 0 0 0 1px #fb7185, 0 0 18px rgba(244,63,94,.55); } }
   .x-big { font-size: 1.75rem; line-height: 1.1; font-weight: 700; }
+  /* CT meter telemetry (Modbus TCP) */
+  .x-phases { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; }
+  .x-phase { border-radius: .75rem; padding: .75rem; background: rgba(30,41,59,.55); box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); transition: opacity .3s; }
+  .x-dim .x-phase { opacity: .4; }
+  .x-btn-restore { border-radius: .75rem; padding: .5rem 1rem; font-size: .875rem; font-weight: 600; color: #a7f3d0; background: rgba(16,185,129,.15); box-shadow: inset 0 0 0 1px rgba(52,211,153,.45); transition: background .15s; }
+  .x-btn-restore:hover { background: rgba(16,185,129,.28); }
+  @media (max-width: 480px) { .x-phases { grid-template-columns: minmax(0, 1fr); } }
   @media (prefers-reduced-motion: reduce) { .x-flash { animation: none; } }
 </style>
 </head>
@@ -232,6 +239,33 @@
     </div>
   </section>
 
+  <!-- CT meter telemetry: Shelly Pro 3EM over Modbus TCP -->
+  <section id="ct-card" class="hidden rounded-2xl bg-slate-900/60 ring-1 ring-white/10 p-4">
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <h2 class="text-sm font-semibold text-slate-300">CT Meter Telemetry (Modbus TCP)</h2>
+        <p id="ct-sub" class="text-xs text-slate-500"></p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span id="ct-link" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">—</span>
+        <span id="ct-state" class="rounded-full px-3 py-1 ring-1 ring-white/10 bg-slate-800 text-slate-300">—</span>
+        <button id="ct-cut-btn" type="button" class="x-btn-rogue hidden">Cut Modbus link</button>
+      </div>
+    </div>
+    <div class="mt-3 grid gap-5 lg:grid-cols-3">
+      <div id="ct-phases" class="x-phases lg:col-span-2"></div>
+      <dl class="space-y-1 text-sm tabular">
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Total active power</dt><dd id="ct-total" class="font-semibold">—</dd></div>
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Poll latency</dt><dd id="ct-latency">—</dd></div>
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Last reading</dt><dd id="ct-age">—</dd></div>
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Polls ok / failed</dt><dd id="ct-polls">—</dd></div>
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Registers</dt><dd id="ct-regs" class="text-xs text-slate-400">—</dd></div>
+      </dl>
+    </div>
+    <div id="ct-alarm" class="x-alarm mt-3 hidden" role="alert"></div>
+    <p id="ct-note" class="mt-2 text-[11px] leading-snug text-slate-500"></p>
+  </section>
+
   <!-- Chargers -->
   <section>
     <div class="mb-3 flex items-baseline justify-between">
@@ -361,7 +395,82 @@ function render(s) {
   renderAlerts(s.alerts);
   renderPricing(s.pricing);
   renderSecurity(s.security, s.demo);
+  renderCtMeter(s.ct_meter, t, site, s.demo);
   renderControls(s.demo, peak, s.pricing);
+}
+
+// ---- CT meter telemetry (Shelly Pro 3EM, Modbus TCP) ----
+const PHASE_COLORS = ["#f59e0b", "#38bdf8", "#a78bfa"];
+const fmtNum = (v, d, unit) => (v === null || v === undefined) ? "—" : `${Number(v).toFixed(d)} ${unit}`;
+let phaseEls = [], ctAlarmShown = false, meterLinkBusy = false;
+function makePhase(name, i) {
+  const root = el("div", "x-phase");
+  const top = el("div", "flex items-baseline justify-between");
+  const label = el("span", "text-xs uppercase tracking-wider text-slate-400");
+  const dot = el("i", "x-dot"); dot.style.background = PHASE_COLORS[i];
+  label.append(dot, `Phase ${name}`);
+  const pf = el("span", "text-xs text-slate-500 tabular", "PF —");
+  top.append(label, pf);
+  const kw = el("p", "mt-1 tabular text-2xl font-bold", "— kW");
+  const row = el("div", "mt-1 flex justify-between text-sm tabular text-slate-300");
+  const volts = el("span", "", "— V"), amps = el("span", "", "— A");
+  row.append(volts, amps);
+  root.append(top, kw, row);
+  phaseEls.push({ pf, kw, volts, amps });
+  return root;
+}
+function renderCtMeter(ct, tele, site, demo) {
+  $("ct-card").classList.toggle("hidden", !ct.enabled);
+  if (!ct.enabled) return;
+  const host = ct.ip.includes(":") ? `[${ct.ip}]` : ct.ip;
+  badge("ct-link", `${ct.simulated ? "Simulator" : "Physical meter"} · ${host}:${ct.port}`, ct.simulated ? "info" : "ok");
+  $("ct-sub").textContent = `${ct.model} · unit ${ct.unit_id} · polled every ${ct.poll_interval_s} s · NEC 625.42 safe-throttle after ${ct.stale_after_s} s without a reading`;
+  const state = tele.state;
+  if (state === "ok") badge("ct-state", "Live", "ok");
+  else if (state === "stale") badge("ct-state", "Safe-throttle", "bad");
+  else if (state === "missing") badge("ct-state", "No meter · safe-throttle", "bad");
+  else badge("ct-state", "Waiting for first reading", "idle");
+
+  const box = $("ct-phases");
+  if (!phaseEls.length) box.replaceChildren(...["A", "B", "C"].map(makePhase));
+  ct.phases.forEach((p, i) => {
+    const e = phaseEls[i];
+    e.kw.textContent = fmtNum(p.power_kw, 2, "kW");
+    e.volts.textContent = fmtNum(p.voltage_v, 1, "V");
+    e.amps.textContent = fmtNum(p.current_a, 1, "A");
+    e.pf.textContent = `PF ${p.power_factor === null ? "—" : p.power_factor.toFixed(2)}`;
+  });
+  box.classList.toggle("x-dim", state !== "ok");
+  $("ct-total").textContent = ct.total ? fmtNum(ct.total.power_kw, 2, "kW") : "—";
+  $("ct-latency").textContent = ct.latency_ms === null ? "—" : `${ct.latency_ms.toFixed(1)} ms (avg ${ct.latency_avg_ms.toFixed(1)})`;
+  $("ct-age").textContent = ct.age_s === null ? "—" : `${ct.age_s.toFixed(1)} s ago (limit ${ct.stale_after_s} s)`;
+  $("ct-polls").textContent = `${ct.polls_ok.toLocaleString()} / ${ct.polls_failed.toLocaleString()}`;
+  $("ct-regs").textContent = ct.register_base === null ? "—" : `input regs ${ct.register_base}+ · float32 ${ct.word_order}`;
+
+  const alarm = $("ct-alarm"), fallback = state === "stale" || state === "missing";
+  if (fallback) {
+    alarm.textContent = state === "stale"
+      ? `⚠ NEC 625.42 safe-throttle · no Modbus packets for ${tele.age_s} s (limit ${tele.stale_after_s} s) · EV budget held at ${fmtKw(site.budget_kw)}`
+      : `⚠ NEC 625.42 safe-throttle · no reading from the meter since startup · EV budget held at ${fmtKw(site.budget_kw)}`;
+    if (!ctAlarmShown) { alarm.classList.remove("hidden", "x-flash"); void alarm.offsetWidth; alarm.classList.add("x-flash"); }
+  } else {
+    alarm.classList.add("hidden");
+  }
+  ctAlarmShown = fallback;
+  const notes = [];
+  if (ct.consecutive_failures) notes.push(`Last error: ${ct.last_error} (${ct.consecutive_failures} failed poll${ct.consecutive_failures === 1 ? "" : "s"} in a row)`);
+  if (ct.warnings.length) notes.push(`Meter reports: ${ct.warnings.join(", ")}`);
+  if (ct.meter_time) notes.push(`Meter clock ${new Date(ct.meter_time).toLocaleTimeString()}`);
+  $("ct-note").textContent = notes.join(" · ");
+
+  const link = demo.enabled ? demo.meter_link : null, btn = $("ct-cut-btn");
+  btn.classList.toggle("hidden", !(link && link.available));
+  if (link && link.available) {
+    btn.className = link.connected ? "x-btn-rogue" : "x-btn-restore";
+    btn.textContent = link.connected ? "Cut Modbus link (test safe-throttle)" : "Restore Modbus link";
+    btn.dataset.connected = String(link.connected);
+    btn.disabled = meterLinkBusy;
+  }
 }
 
 // ---- wholesale price ----
@@ -635,6 +744,12 @@ $("rogue-btn").addEventListener("click", async () => {
   rogueBusy = true;
   $("rogue-btn").disabled = true;
   try { await post("/api/demo/rogue-charger"); } finally { rogueBusy = false; }
+});
+
+$("ct-cut-btn").addEventListener("click", async () => {
+  meterLinkBusy = true;
+  $("ct-cut-btn").disabled = true;
+  try { await post("/api/demo/meter-link", { connected: $("ct-cut-btn").dataset.connected !== "true" }); } finally { meterLinkBusy = false; }
 });
 
 // ---- polling ----

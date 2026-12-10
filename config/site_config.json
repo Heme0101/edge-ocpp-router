@@ -51,6 +51,15 @@
     "boost_below_usd_per_mwh": 20.0,
     "throttle_above_usd_per_mwh": 150.0
   },
+  "ct_meter": {
+    "source": "shelly_modbus",
+    "shelly_ip": "127.0.0.1",
+    "port": null,
+    "unit_id": 1,
+    "poll_interval_s": 0.5,
+    "timeout_s": 1.0,
+    "stale_after_s": 2.0
+  },
   "server": {
     "host": "localhost",
     "port": 9000,

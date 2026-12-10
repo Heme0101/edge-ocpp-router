@@ -444,3 +444,10 @@ def test_held_total_never_exceeds_tolerance_randomised():
         assert 0 <= held <= tolerance
         for k in keys:
             assert result[k] in (send[k], committed[k])
+
+
+def test_hold_small_cuts_never_holds_a_stop():
+    # A cut to 0 W stops the car: it goes out even when it is within the tolerance.
+    assert gateway.hold_small_cuts({"A": 0}, {"A": 1747}, {"A": 1747}, 2400) == {"A": 0}
+    assert gateway.hold_small_cuts({"A": 0, "B": 1900}, {"A": 1500, "B": 2000}, {"A": 1500, "B": 2000},
+                                   2400) == {"A": 0, "B": 2000}

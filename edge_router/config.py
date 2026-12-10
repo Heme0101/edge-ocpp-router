@@ -29,6 +29,7 @@ _SCHEMA = {
     "grid_signal": {"enabled", "poll_interval_s", "max_age_s"},
     "pricing": {"mode", "caiso_node", "live_fetch", "poll_interval_s", "max_age_s",
                 "boost_below_usd_per_mwh", "throttle_above_usd_per_mwh"},
+    "ct_meter": {"source", "shelly_ip", "port", "unit_id", "poll_interval_s", "timeout_s", "stale_after_s"},
     "server": {"host", "port", "dashboard_port", "allocation_interval_s", "profile_refresh_s",
                "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path",
                "tls_cert_path", "tls_key_path"},
@@ -51,6 +52,14 @@ PRICING_MODES = ("pge_tou", "caiso_lmp")   # PG&E peak windows, or the CAISO who
 MIN_PRICE_USD_PER_MWH, MAX_PRICE_USD_PER_MWH = -2000.0, 5000.0
 MIN_CAISO_POLL_S = 30.0             # CAISO OASIS refuses clients that query too often
 _CAISO_NODE = re.compile(r"[A-Za-z0-9_\-]{1,64}")
+# ct_meter.source: where the main-feeder CT reading comes from. "ocpp": a site meter that
+# connects as a charge point and sends MeterValues; "shelly_modbus": a Shelly Pro 3EM
+# polled over Modbus TCP (see shelly_modbus.py).
+CT_SOURCES = ("ocpp", "shelly_modbus")
+MODBUS_TCP_PORT = 502               # the standard port, used by the physical meter
+SHELLY_SIM_PORT = 5020              # the local simulator: above 1023, so no root needed
+MIN_CT_POLL_S = 0.1
+MAX_CT_STALE_S = 60.0
 
 
 class ConfigError(ValueError):
@@ -124,6 +133,18 @@ class SiteConfig:
     caiso_max_age_s: float              # an older live price is replaced by the schedule
     price_boost_below_usd_per_mwh: float      # at or below: no price cap (charge as fast as allowed)
     price_throttle_above_usd_per_mwh: float   # at or above: tariff.peak_budget_cap_kw
+    # The main-feeder CT (see CT_SOURCES). For a Shelly Pro 3EM: its address (an IP
+    # literal on a private network or loopback), Modbus TCP port (None: 5020 on loopback,
+    # where the simulator runs, otherwise the standard 502) and unit id, how often it is
+    # polled, how long one poll may take, and how old its last reading may get before
+    # the EV budget drops to the safe floor (NEC 625.42 safe-throttle).
+    ct_source: str
+    shelly_ip: str
+    shelly_port: int | None
+    shelly_unit_id: int
+    ct_poll_interval_s: float
+    ct_timeout_s: float
+    ct_meter_stale_after_s: float
     # Tariff rates for the savings estimate (None: savings are reported in kW/kWh only).
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
@@ -213,6 +234,52 @@ class SiteConfig:
                               "cross the network in plain text")
         self._check_rates()
         self._check_pricing()
+        self._check_ct_meter()
+
+    def _check_ct_meter(self):
+        if self.ct_source not in CT_SOURCES:
+            raise ConfigError(f"ct_meter.source must be one of {', '.join(CT_SOURCES)}, got {self.ct_source!r}")
+        if not is_allowed_meter_ip(self.shelly_ip):
+            raise ConfigError("ct_meter.shelly_ip must be an IP address on a private network or loopback "
+                              f"(e.g. 192.168.33.2 or 127.0.0.1), got {self.shelly_ip!r}: Modbus TCP has no "
+                              "authentication or encryption, so the meter must never be reached across the "
+                              "internet, and a host name would let DNS decide which device is trusted")
+        if self.shelly_port is not None and (isinstance(self.shelly_port, bool) or not isinstance(
+                self.shelly_port, int) or not 1 <= self.shelly_port <= 65535):
+            raise ConfigError("ct_meter.port must be a whole number from 1 to 65535, or null "
+                              f"(automatic: {SHELLY_SIM_PORT} on loopback, {MODBUS_TCP_PORT} otherwise)")
+        if isinstance(self.shelly_unit_id, bool) or not isinstance(self.shelly_unit_id, int) \
+                or not 0 <= self.shelly_unit_id <= 255:
+            raise ConfigError("ct_meter.unit_id must be a whole number from 0 to 255")
+        _check("ct_meter.stale_after_s", self.ct_meter_stale_after_s, low=0.0, low_inclusive=False,
+               high=MAX_CT_STALE_S)
+        # A reading must have the chance to arrive, several times, before it counts as stale.
+        _check("ct_meter.poll_interval_s", self.ct_poll_interval_s, low=MIN_CT_POLL_S,
+               high=self.ct_meter_stale_after_s, high_inclusive=False)
+        _check("ct_meter.timeout_s", self.ct_timeout_s, low=0.0, low_inclusive=False,
+               high=self.ct_meter_stale_after_s, high_inclusive=False)
+
+    @property
+    def ct_meter_port(self) -> int:
+        """The Shelly's Modbus TCP port: as configured, or 5020 on loopback (the local
+        simulator) and 502 (the standard port) anywhere else. So moving from the simulator
+        to the physical meter takes only a new shelly_ip."""
+        if self.shelly_port is not None:
+            return self.shelly_port
+        return SHELLY_SIM_PORT if is_loopback_host(self.shelly_ip) else MODBUS_TCP_PORT
+
+    @property
+    def ct_stale_after_s(self) -> float:
+        """How old the main-feeder CT reading may be before the safe floor applies."""
+        return self.ct_meter_stale_after_s if self.ct_source == "shelly_modbus" else self.telemetry_stale_after_s
+
+    @property
+    def ct_meter_label(self) -> str:
+        """Names the CT meter in log messages."""
+        if self.ct_source != "shelly_modbus":
+            return self.site_meter_id
+        host = f"[{self.shelly_ip}]" if ":" in self.shelly_ip else self.shelly_ip
+        return f"the Shelly Pro 3EM at {host}:{self.ct_meter_port}"
 
     def _check_pricing(self):
         if self.pricing_mode not in PRICING_MODES:
@@ -337,7 +404,7 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
     site, chargers, telemetry = data["site"], data["chargers"], data["telemetry"]
     service = data["electrical_service"]
     tariff, grid, server = data["tariff"], data["grid_signal"], data["server"]
-    pricing = data["pricing"]
+    pricing, ct_meter = data["pricing"], data["ct_meter"]
 
     log_path = _relative_to(path, server["session_log_path"])
     credentials_path = _relative_to(path, server["credentials_path"])
@@ -392,6 +459,13 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
                                            pricing["boost_below_usd_per_mwh"]),
         price_throttle_above_usd_per_mwh=_num("pricing.throttle_above_usd_per_mwh",
                                               pricing["throttle_above_usd_per_mwh"]),
+        ct_source=ct_meter["source"],
+        shelly_ip=ct_meter["shelly_ip"],
+        shelly_port=ct_meter["port"],
+        shelly_unit_id=ct_meter["unit_id"],
+        ct_poll_interval_s=_num("ct_meter.poll_interval_s", ct_meter["poll_interval_s"]),
+        ct_timeout_s=_num("ct_meter.timeout_s", ct_meter["timeout_s"]),
+        ct_meter_stale_after_s=_num("ct_meter.stale_after_s", ct_meter["stale_after_s"]),
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),
@@ -415,6 +489,22 @@ def is_loopback_host(host) -> bool:
         return ipaddress.ip_address(host.strip()).is_loopback
     except ValueError:
         return False
+
+
+def is_allowed_meter_ip(value) -> bool:
+    """An IP address literal (not a host name) on loopback, a private network or the
+    link-local range: the only places a Modbus TCP meter may be polled from."""
+    if not isinstance(value, str) or value != value.strip():
+        return False
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if address.is_loopback:
+        return True                 # checked first: Python counts ::1 as "reserved" (in ::/8)
+    if address.is_unspecified or address.is_multicast or address.is_reserved:
+        return False
+    return address.is_private or address.is_link_local
 
 
 def _exact_keys(where, section, expected):

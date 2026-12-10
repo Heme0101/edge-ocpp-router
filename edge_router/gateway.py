@@ -196,13 +196,13 @@ def hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w):
     A cut smaller than the CT meter's own accuracy only chases measurement noise and
     costs a message per charger per reading. Cuts are held (the car keeps its accepted
     limit) smallest first, as long as the TOTAL held back across all chargers stays
-    within tolerance_w (the meter's accuracy). Anything beyond that, including any cut
-    that stops a car, goes out at once. Only a car whose accepted limit is known and
+    within tolerance_w (the meter's accuracy). Anything beyond that, and any cut that
+    stops a car (to 0 W), goes out at once. Only a car whose accepted limit is known and
     has nothing newer in flight can be held. Integer watts.
     """
     result = dict(send_w)
     cuts = sorted((committed_w[key] - watts, str(key), key) for key, watts in send_w.items()
-                  if watts < committed_w[key] and accepted_w.get(key) == committed_w[key])
+                  if 0 < watts < committed_w[key] and accepted_w.get(key) == committed_w[key])
     held = 0
     for size, _, key in cuts:
         if held + size > tolerance_w:
@@ -271,8 +271,9 @@ def decide_ev_budget(cfg: SiteConfig, building_load_kw, telemetry_age_s,
     """This cycle's total EV budget.
 
     1. Building load: fresh CT reading -> panel limit - load - margin. No reading, or one
-       older than stale_after_s -> stale_floor_kw: not 0 W (which can fault EVs) and
-       not full power (which can trip breakers).
+       older than cfg.ct_stale_after_s (telemetry.stale_after_s for an OCPP site meter,
+       ct_meter.stale_after_s for a Shelly on Modbus TCP) -> stale_floor_kw: not 0 W
+       (which can fault EVs) and not full power (which can trip breakers).
     2. Cap: a live grid signal no older than max_age_s wins. Without one, in CAISO price
        mode (price_usd_per_mwh given) the wholesale price sets the cap (pricing.py);
        otherwise the local tariff peak windows apply. The lower of (1) and the cap is
@@ -280,7 +281,7 @@ def decide_ev_budget(cfg: SiteConfig, building_load_kw, telemetry_age_s,
     peak: whether a tariff peak window is in effect; None = work it out from `now`.
     """
     stale = (building_load_kw is None or telemetry_age_s is None
-             or telemetry_age_s > cfg.telemetry_stale_after_s)
+             or telemetry_age_s > cfg.ct_stale_after_s)
     base_kw = cfg.stale_floor_kw if stale else available_ev_budget_kw(building_load_kw, cfg)
 
     grid_ok = (grid_signal_cap_kw is not None and grid_signal_age_s is not None
