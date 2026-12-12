@@ -255,7 +255,8 @@
     <div class="mt-3 grid gap-5 lg:grid-cols-3">
       <div id="ct-phases" class="x-phases lg:col-span-2"></div>
       <dl class="space-y-1 text-sm tabular">
-        <div class="flex justify-between gap-3"><dt class="text-slate-400">Total active power</dt><dd id="ct-total" class="font-semibold">—</dd></div>
+        <div class="flex justify-between gap-3"><dt class="text-slate-400">Clamp active power</dt><dd id="ct-total" class="font-semibold">—</dd></div>
+        <div class="flex justify-between gap-3"><dt id="ct-scale-label" class="text-slate-400">Building load</dt><dd id="ct-building" class="font-semibold">—</dd></div>
         <div class="flex justify-between gap-3"><dt class="text-slate-400">Poll latency</dt><dd id="ct-latency">—</dd></div>
         <div class="flex justify-between gap-3"><dt class="text-slate-400">Last reading</dt><dd id="ct-age">—</dd></div>
         <div class="flex justify-between gap-3"><dt class="text-slate-400">Polls ok / failed</dt><dd id="ct-polls">—</dd></div>
@@ -435,13 +436,15 @@ function renderCtMeter(ct, tele, site, demo) {
   if (!phaseEls.length) box.replaceChildren(...["A", "B", "C"].map(makePhase));
   ct.phases.forEach((p, i) => {
     const e = phaseEls[i];
-    e.kw.textContent = fmtNum(p.power_kw, 2, "kW");
+    e.kw.textContent = fmtNum(p.power_kw, 3, "kW");
     e.volts.textContent = fmtNum(p.voltage_v, 1, "V");
     e.amps.textContent = fmtNum(p.current_a, 1, "A");
     e.pf.textContent = `PF ${p.power_factor === null ? "—" : p.power_factor.toFixed(2)}`;
   });
   box.classList.toggle("x-dim", state !== "ok");
-  $("ct-total").textContent = ct.total ? fmtNum(ct.total.power_kw, 2, "kW") : "—";
+  $("ct-total").textContent = ct.total ? fmtNum(ct.total.power_kw, 3, "kW") : "—";
+  $("ct-scale-label").textContent = `Building load (clamp × ${ct.scale_factor})`;
+  $("ct-building").textContent = ct.total ? fmtNum(ct.total.building_kw, 1, "kW") : "—";
   $("ct-latency").textContent = ct.latency_ms === null ? "—" : `${ct.latency_ms.toFixed(1)} ms (avg ${ct.latency_avg_ms.toFixed(1)})`;
   $("ct-age").textContent = ct.age_s === null ? "—" : `${ct.age_s.toFixed(1)} s ago (limit ${ct.stale_after_s} s)`;
   $("ct-polls").textContent = `${ct.polls_ok.toLocaleString()} / ${ct.polls_failed.toLocaleString()}`;

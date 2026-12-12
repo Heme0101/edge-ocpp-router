@@ -29,7 +29,8 @@ _SCHEMA = {
     "grid_signal": {"enabled", "poll_interval_s", "max_age_s"},
     "pricing": {"mode", "caiso_node", "live_fetch", "poll_interval_s", "max_age_s",
                 "boost_below_usd_per_mwh", "throttle_above_usd_per_mwh"},
-    "ct_meter": {"source", "shelly_ip", "port", "unit_id", "poll_interval_s", "timeout_s", "stale_after_s"},
+    "ct_meter": {"source", "shelly_ip", "port", "unit_id", "poll_interval_s", "timeout_s", "stale_after_s",
+                 "scale_factor"},
     "server": {"host", "port", "dashboard_port", "allocation_interval_s", "profile_refresh_s",
                "call_timeout_s", "meter_sample_interval_s", "session_log_path", "credentials_path",
                "tls_cert_path", "tls_key_path"},
@@ -60,6 +61,11 @@ MODBUS_TCP_PORT = 502               # the standard port, used by the physical me
 SHELLY_SIM_PORT = 5020              # the local simulator: above 1023, so no root needed
 MIN_CT_POLL_S = 0.1
 MAX_CT_STALE_S = 60.0
+# ct_meter.scale_factor: the Shelly's CT clamps sit on one part of the building, not on
+# the utility feed, so their reading is multiplied by this to give the whole building's
+# load (the EV chargers are not on the clamped circuits). 300: a commercial building
+# about 300 times the clamped circuits.
+MAX_CT_SCALE_FACTOR = 10_000.0
 
 
 class ConfigError(ValueError):
@@ -145,6 +151,9 @@ class SiteConfig:
     ct_poll_interval_s: float
     ct_timeout_s: float
     ct_meter_stale_after_s: float
+    # Shelly only: reading x ct_scale_factor = the building's load, EVs excluded (see
+    # MAX_CT_SCALE_FACTOR). Not used for the OCPP site meter, which measures the whole site.
+    ct_scale_factor: float
     # Tariff rates for the savings estimate (None: savings are reported in kW/kWh only).
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
@@ -256,6 +265,8 @@ class SiteConfig:
         # A reading must have the chance to arrive, several times, before it counts as stale.
         _check("ct_meter.poll_interval_s", self.ct_poll_interval_s, low=MIN_CT_POLL_S,
                high=self.ct_meter_stale_after_s, high_inclusive=False)
+        _check("ct_meter.scale_factor", self.ct_scale_factor, low=0.0, low_inclusive=False,
+               high=MAX_CT_SCALE_FACTOR)
         _check("ct_meter.timeout_s", self.ct_timeout_s, low=0.0, low_inclusive=False,
                high=self.ct_meter_stale_after_s, high_inclusive=False)
 
@@ -272,6 +283,13 @@ class SiteConfig:
     def ct_stale_after_s(self) -> float:
         """How old the main-feeder CT reading may be before the safe floor applies."""
         return self.ct_meter_stale_after_s if self.ct_source == "shelly_modbus" else self.telemetry_stale_after_s
+
+    @property
+    def ct_measures_evs(self) -> bool:
+        """True: the CT reading is the whole site, EV chargers included (the OCPP site
+        meter on the main feeder). False: it is the building only, scaled by
+        ct_scale_factor (the Shelly Pro 3EM, clamped on part of the building)."""
+        return self.ct_source == "ocpp"
 
     @property
     def ct_meter_label(self) -> str:
@@ -466,6 +484,7 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         ct_poll_interval_s=_num("ct_meter.poll_interval_s", ct_meter["poll_interval_s"]),
         ct_timeout_s=_num("ct_meter.timeout_s", ct_meter["timeout_s"]),
         ct_meter_stale_after_s=_num("ct_meter.stale_after_s", ct_meter["stale_after_s"]),
+        ct_scale_factor=_num("ct_meter.scale_factor", ct_meter["scale_factor"]),
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),

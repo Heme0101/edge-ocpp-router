@@ -429,6 +429,7 @@ class CtMeterMonitor:
             "simulated": is_loopback_host(cfg.shelly_ip),
             "poll_interval_s": cfg.ct_poll_interval_s,
             "stale_after_s": cfg.ct_stale_after_s,
+            "scale_factor": cfg.ct_scale_factor,
             "state": "waiting" if reading is None and not self.polls_failed else "stale" if stale else "ok",
             "age_s": _round(age, 2),
             "latency_ms": _round(self.latency_ms, 1),
@@ -446,6 +447,7 @@ class CtMeterMonitor:
         }
         if reading is not None:
             result["total"] = {"power_kw": _round(reading.total_power_w / 1000.0, 3),
+                               "building_kw": _round(reading.total_power_w / 1000.0 * cfg.ct_scale_factor, 3),
                                "current_a": _round(reading.total_current_a, 2),
                                "apparent_kva": _round(reading.total_apparent_va / 1000.0, 3)}
             result["phases"] = [{"name": name, "voltage_v": _round(p.voltage_v, 1),

@@ -216,7 +216,10 @@ def main(argv=None):
     parser.add_argument("--host", default="127.0.0.1", help="loopback address to listen on")
     parser.add_argument("--port", type=int, default=default_port,
                         help=f"default {default_port} (ct_meter in site_config.json)")
-    parser.add_argument("--load-kw", type=float, default=55.0, help="the site's active power")
+    parser.add_argument("--load-kw", type=float, default=55.0,
+                        help="the building's load; the clamps read it divided by --scale-factor")
+    parser.add_argument("--scale-factor", type=float, default=cfg.ct_scale_factor,
+                        help=f"default {cfg.ct_scale_factor:g} (ct_meter.scale_factor)")
     parser.add_argument("--noise-pct", type=float, default=2.0, help="random variation, +/- %% per sample")
     parser.add_argument("--phase-voltage", type=float, default=phase_voltage_v(cfg),
                         help="line-to-neutral volts (default from the site's service voltage)")
@@ -225,8 +228,11 @@ def main(argv=None):
     parser.add_argument("--dropout-after", type=float, metavar="SECONDS",
                         help="stop answering after this long (demonstrates the safe-throttle fallback)")
     args = parser.parse_args(argv)
+    if not (math.isfinite(args.scale_factor) and args.scale_factor > 0):
+        parser.error("--scale-factor must be a positive number")
     rng = random.Random()
-    sim = SimShellyPro3EM(lambda: args.load_kw * (1 + rng.uniform(-1.0, 1.0) * args.noise_pct / 100),
+    sim = SimShellyPro3EM(lambda: args.load_kw * (1 + rng.uniform(-1.0, 1.0) * args.noise_pct / 100)
+                          / args.scale_factor,
                           phase_voltage_v=args.phase_voltage,
                           allowed_clients=args.allow or DEFAULT_ALLOWED_CLIENTS)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-8s %(message)s")

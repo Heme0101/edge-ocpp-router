@@ -1,8 +1,10 @@
 # edge-ocpp-router
 
 An OCPP 1.6J central system that shares a building's spare electrical capacity among
-EV chargers. A CT clamp on the main incoming feeder measures the whole site. From
-that reading, the server works out what everything *other* than the EVs is drawing.
+EV chargers. A CT meter measures the site's load: a Shelly Pro 3EM clamped on part of
+the building (its reading scaled up to the whole building by `ct_meter.scale_factor`,
+300), or a meter on the main incoming feeder that measures the whole site. From that
+reading, the server works out what everything *other* than the EVs is drawing.
 It then gives the EVs what is left, by priority, as `SetChargingProfile` limits. Cuts
 go out immediately, and it never hands out power that a car might still be using.
 
@@ -35,7 +37,7 @@ why this router exists: without it, the site would need a bigger service.
 
 ```mermaid
 flowchart LR
-    SHELLY["Shelly Pro 3EM CTs on the main feeder<br/>(EVs included)"] -- "Modbus TCP :502<br/>input registers 31000+" --> SM["edge_router/shelly_modbus.py<br/>poll every 0.5 s"] --> CS
+    SHELLY["Shelly Pro 3EM CTs on part of the building<br/>(x scale_factor 300, EVs excluded)"] -- "Modbus TCP :502<br/>input registers 31000+" --> SM["edge_router/shelly_modbus.py<br/>poll every 0.5 s"] --> CS
     CT["or: OCPP site meter<br/>(SITE_METER)"] -. "MeterValues<br/>Power.Active.Import" .-> WS
     CP1["Charger CP_1"] <-- "OCPP 1.6J / WebSocket" --> WS
     CP2["Charger CP_2"] <-- "OCPP 1.6J / WebSocket" --> WS
@@ -95,7 +97,7 @@ edge-ocpp-router/
 | `edge_router/auth.py` | Charger and site-meter passwords (OCPP 1.6 Security Profile 1) and the command to manage them. |
 | `edge_router/tls.py` | TLS for `wss://` and `https://` (Security Profile 2 with `auth.py`), plus development certificates. |
 | `edge_router/pricing.py` | CAISO real-time price mode: live price from CAISO OASIS, the offline duck-curve schedule, demo scenarios, and the price → EV budget policy. |
-| `edge_router/shelly_modbus.py` | The main-feeder CT reading from a Shelly Pro 3EM over Modbus TCP: register decoding, the client, the poller and its dashboard status. |
+| `edge_router/shelly_modbus.py` | The building CT reading from a Shelly Pro 3EM over Modbus TCP: register decoding, the client, the poller and its dashboard status. |
 | `edge_router/config.py` | Loads and strictly validates `config/site_config.json`. |
 | `edge_router/sim/chargers.py` | Simulated chargers (with battery physics) and a simulated main-feeder CT clamp. |
 | `edge_router/sim/sim_shelly_modbus.py` | A simulated Shelly Pro 3EM serving the meter's Modbus registers on 127.0.0.1:5020. |
@@ -283,7 +285,7 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 | `--arrival-spread 20` | Cars plug in at random times within 20 s of startup (0 = all at once). |
 | `--charger-kw 6.656` | Each charger's hardware rating (defaults from `config/site_config.json`). |
 | `--ct-interval 1` | Seconds between CT readings (OCPP site meter). |
-| `--ct-source shelly_modbus` | How the CT reading reaches the server (default: `ct_meter.source`). `shelly_modbus` with a loopback `--shelly-ip` runs a simulated Shelly Pro 3EM, fed with the building load plus the cars' draw; with any other address the physical meter measures the site and no meter is simulated. `ocpp` reports as `SITE_METER` over OCPP. |
+| `--ct-source shelly_modbus` | How the CT reading reaches the server (default: `ct_meter.source`). `shelly_modbus` with a loopback `--shelly-ip` runs a simulated Shelly Pro 3EM whose clamps read the building load (no cars) divided by `--ct-scale-factor` (default `ct_meter.scale_factor`); with any other address the physical meter measures the site and no meter is simulated. `ocpp` reports as `SITE_METER` over OCPP. |
 | `--shelly-ip 127.0.0.1 --shelly-port 5020` | Where the simulated Shelly listens (defaults from `ct_meter`). |
 | `--phase-voltage 120` | The simulated Shelly's line-to-neutral voltage (default: from the service voltage). |
 | `--reject-tx CP_2` | CP_2 rejects TxProfile, so the server falls back to ChargePointMaxProfile. |
@@ -293,8 +295,10 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 
 ## How a cycle decides power
 
-1. **Measure the other loads.** The CT clamp on the main feeder measures the whole site,
-   **EVs included**. So: *other loads = CT reading − what the EVs drew at that instant*.
+1. **Measure the other loads.** With the Shelly (the shipped setting) the scaled clamp
+   reading is the building alone, so it *is* the other loads (see "Scale factor" under
+   the Shelly section). With the OCPP site meter, the CT clamp on the main feeder
+   measures the whole site, **EVs included**. So: *other loads = CT reading − what the EVs drew at that instant*.
    The CT and the chargers report at different moments, so each car's draw is paired
    with the CT reading by time and bounded from below and above:
    * The car's last power reading at or before the CT reading is used. With none, the
@@ -455,10 +459,25 @@ prices and falls back on its own when the Wi-Fi is off.
 
 ## Shelly Pro 3EM CT meter (Modbus TCP)
 
-With `ct_meter.source: "shelly_modbus"` (the shipped setting), the main-feeder CT reading
-comes from a Shelly Pro 3EM polled over Modbus TCP every `poll_interval_s` (0.5 s),
-instead of from a site meter sending OCPP MeterValues. One source at a time: in this mode
-MeterValues from `SITE_METER` are ignored, with one warning.
+With `ct_meter.source: "shelly_modbus"` (the shipped setting), the CT reading comes from
+a Shelly Pro 3EM polled over Modbus TCP every `poll_interval_s` (0.5 s), instead of from
+a site meter sending OCPP MeterValues. One source at a time: in this mode MeterValues
+from `SITE_METER` are ignored, with one warning.
+
+**Scale factor: the clamps measure part of the building.** The Shelly's CTs are not on
+the utility feed and do not set the panel or grid capacity (that is `site.panel_limit_kw`).
+They sit on circuits that are a sample of the building, so:
+
+* *building load = clamp reading × `ct_meter.scale_factor`* (300: a commercial building
+  about 300 times the clamped circuits; 0.2 kW on the clamps = a 60 kW building);
+* the EV chargers are **not** on the clamped circuits, so the scaled reading *is* the
+  other loads: nothing is subtracted for the cars;
+* *site load = building load + the cars' own recent power readings*, which is what the
+  over-panel alert and the dashboard's site total use.
+
+The dashboard card shows both the raw clamp kW (per phase and total) and the scaled
+building load. The OCPP site meter is never scaled: it is on the main feeder and
+measures the whole site, cars included (see "How a cycle decides power").
 
 **What is read.** Input registers (function code 4) of the meter's EM block, from the
 Shelly API documentation: total active power at 31013 (the CT reading the budget uses),
@@ -494,10 +513,12 @@ client that reaches port 502. So:
   source addresses (default: this machine), closing anything else unanswered.
 
 **The simulator.** `python -m edge_router.sim.sim_shelly_modbus` serves the same
-registers on `127.0.0.1:5020` (port 5020, not 502, so no root is needed). It runs a fixed
-load (`--load-kw`, `--noise-pct`) and can go silent with `--dropout-after`. The charger
-simulator and the demo start one by themselves when `shelly_ip` is a loopback address,
-fed with the building load plus what the simulated cars draw.
+registers on `127.0.0.1:5020` (port 5020, not 502, so no root is needed). It simulates a
+fixed building load (`--load-kw`, `--noise-pct`), which its clamps read divided by
+`--scale-factor` (default `ct_meter.scale_factor`), and can go silent with
+`--dropout-after`. The charger simulator and the demo start one by themselves when
+`shelly_ip` is a loopback address; its clamps read the simulated building (no cars)
+divided by the scale factor, so the router's scaled reading matches the building.
 
 **Moving to the physical meter.** `ct_meter.port: null` means 5020 on loopback and the
 standard 502 anywhere else, so switching takes one change:
@@ -511,9 +532,10 @@ standard 502 anywhere else, so switching takes one change:
    plausible phase voltages, and the detected register base and word order. Unplug the
    meter's network cable: within about 2 s the card shows the safe-throttle alarm and
    the EV budget drops to the floor.
-5. The CTs must be on the **main feeder, upstream of the chargers** (see "Assumptions and
-   limits"). Check the CT rating on the clamps: the readings are only good up to that
-   current per phase.
+5. Clamp the CTs on building circuits that **do not feed the chargers**, and set
+   `ct_meter.scale_factor` to how many times larger the whole building's load is than
+   those circuits (300 shipped). Check the CT rating on the clamps: the readings are
+   only good up to that current per phase.
 
 ## Charger authentication
 
@@ -674,6 +696,7 @@ bounds catch cents typed as dollars.
 | `ct_meter.unit_id` | 1 | Modbus unit id sent with each request. |
 | `ct_meter.poll_interval_s` | 0.5 | Seconds between polls (at least 0.1, below `stale_after_s`). |
 | `ct_meter.timeout_s` | 1.0 | Most one poll may take, connecting included (below `stale_after_s`). |
+| `ct_meter.scale_factor` | 300.0 | Shelly only: the clamps measure part of the building; reading × this = the building's load (EVs excluded). Above 0, at most 10000. The OCPP site meter is never scaled. |
 | `ct_meter.stale_after_s` | 2.0 | Shelly: reading age after which the EV budget drops to `telemetry.stale_floor_kw` (NEC 625.42 safe-throttle). At most 60. |
 | `server.host` / `server.port` | localhost / 9000 | Where the server listens. |
 | `server.dashboard_port` | 8000 | Dashboard and JSON API (same host); must differ from `port`. |
@@ -715,9 +738,13 @@ This is engineering guidance, not legal advice. The authority having jurisdictio
 
 ## Assumptions and limits
 
-* **The CT is on the main feeder, upstream of the chargers**, so it measures the EVs too.
-  If it were downstream (EVs excluded), the EV draw would be subtracted from a reading
-  that never contained it, overstating the free capacity.
+* **Where the CT is decides the math.** The OCPP site meter must be on the main feeder,
+  upstream of the chargers, so it measures the EVs too (their draw is subtracted). The
+  Shelly must be on building circuits that do **not** feed the chargers (nothing is
+  subtracted; the reading is scaled by `ct_meter.scale_factor`). A Shelly clamp that
+  saw the chargers would count their draw as building load: safe, but it wastes capacity.
+  The scaled reading is only as good as the factor: if the rest of the building does not
+  move with the clamped circuits, the estimate is off by the difference.
 * **Phase balance is not managed.** Breakers trip per phase, but the budget is in total
   kW. On a 3-phase service, wire single-phase chargers across rotating phase pairs, and
   size `safety_margin_kw` for the worst imbalance.

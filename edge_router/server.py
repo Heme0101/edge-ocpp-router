@@ -161,7 +161,7 @@ class Charger:
 @dataclass
 class Plan:
     decision: gateway.BudgetDecision
-    site_load_kw: float | None              # CT reading: the whole site, EVs included
+    site_load_kw: float | None              # the whole site, EVs included
     other_load_kw: float | None             # everything that is not an EV
     reserved_w: int                         # held for offline / uncontrollable cars
     targets_w: dict                         # (charger_id, connector_id) -> W the car should get
@@ -222,7 +222,11 @@ class CentralSystem:
                  monotonic=time.monotonic, clock=utc_now):
         self.cfg = cfg
         self.chargers: dict[str, Charger] = {}
-        self.site_load_kw: float | None = None             # main-feeder CT: EVs included
+        # ct_load_kw: the CT reading as used (Shelly: x ct_scale_factor). On the OCPP site
+        # meter it is the whole site; on the Shelly, the building only (cfg.ct_measures_evs).
+        # site_load_kw: the whole site, EVs included, at the last CT reading.
+        self.ct_load_kw: float | None = None
+        self.site_load_kw: float | None = None
         self.last_meter_timestamp: float | None = None     # monotonic time of last CT reading
         self._wake: asyncio.Event | None = None
         self._over_panel = False
@@ -534,15 +538,17 @@ class CentralSystem:
         if reading.power_w is None:
             log.warning("site meter sent MeterValues without a readable Power.Active.Import; ignored")
             return
-        self._set_site_load_kw(reading.power_w / 1000.0)
+        self._set_ct_load_kw(reading.power_w / 1000.0)
 
     def record_ct_meter_reading(self, reading: shelly_modbus.ShellyReading, latency_s: float, *,
                                 base: int | None = None, low_word_first: bool | None = None):
-        """A checked reading from the Shelly Pro 3EM (see shelly_modbus.ct_meter_poller)."""
+        """A checked reading from the Shelly Pro 3EM (see shelly_modbus.ct_meter_poller).
+        Its clamps measure part of the building, so the reading is scaled up to the whole
+        building by ct_scale_factor; the EVs are not in it."""
         if self.ct_meter is None:
             raise RuntimeError("ct_meter.source is not shelly_modbus")
         self.ct_meter.record_reading(reading, latency_s, base=base, low_word_first=low_word_first)
-        self._set_site_load_kw(reading.total_power_w / 1000.0)
+        self._set_ct_load_kw(reading.total_power_w / 1000.0 * self.cfg.ct_scale_factor)
         self._arm_stale_watchdog()
 
     def record_ct_meter_failure(self, error: BaseException):
@@ -565,8 +571,26 @@ class CentralSystem:
         self._stale_watchdog = loop.call_later(self.cfg.ct_stale_after_s + STALE_WATCHDOG_SLACK_S,
                                                self.wake_now)
 
-    def _set_site_load_kw(self, kw: float):
-        self.site_load_kw = kw
+    def _ev_draw_now_kw(self) -> float:
+        """What the cars draw by their own recent power readings (a car with no recent
+        reading counts 0; a car whose transaction is over draws nothing)."""
+        now, total_w = self._monotonic(), 0.0
+        for charger_id, charger in self.chargers.items():
+            if charger_id == self.cfg.site_meter_id:
+                continue
+            for connector in charger.connectors.values():
+                session = connector.session
+                if (session is None or session.charging_stopped or session.power_w is None
+                        or session.power_at is None
+                        or now - session.power_at > self.cfg.telemetry_stale_after_s):
+                    continue
+                total_w += max(0.0, session.power_w)
+        return total_w / 1000.0
+
+    def _set_ct_load_kw(self, kw: float):
+        self.ct_load_kw = kw
+        # A CT on the building only: the whole site is the building plus the cars.
+        self.site_load_kw = kw if self.cfg.ct_measures_evs else kw + self._ev_draw_now_kw()
         self.last_meter_timestamp = self._monotonic()
         # Alerts are raised once per episode, not on every reading.
         over_panel = self.site_load_kw > self.cfg.panel_limit_kw
@@ -576,14 +600,14 @@ class CentralSystem:
         elif self._over_panel and not over_panel:
             log.warning("site back under the panel limit (%.1f kW)", self.site_load_kw)
         self._over_panel = over_panel
-        negative = self.site_load_kw < 0.0
+        negative = self.ct_load_kw < 0.0
         if negative and not self._ct_negative:
-            log.critical("CRITICAL ALERT: the main-feeder CT reads %.1f kW (negative). Either the "
+            log.critical("CRITICAL ALERT: the CT reads %.1f kW (negative). Either the "
                          "clamp is installed backwards or the site is exporting power; neither can "
                          "be trusted for load management, so the EV budget is 0 until it reads "
-                         "positive again", self.site_load_kw)
+                         "positive again", self.ct_load_kw)
         elif self._ct_negative and not negative:
-            log.warning("main-feeder CT reads positive again (%.1f kW)", self.site_load_kw)
+            log.warning("the CT reads positive again (%.1f kW)", self.ct_load_kw)
         self._ct_negative = negative
         if self.site_load_kw > self.cfg.panel_limit_kw - self.cfg.safety_margin_kw:
             self.wake_now()             # into the safety margin: don't wait for the next cycle
@@ -759,7 +783,7 @@ class CentralSystem:
                 session = connector.session
                 if session is None or session.charging_stopped:
                     continue
-                if self.last_meter_timestamp is not None:
+                if cfg.ct_measures_evs and self.last_meter_timestamp is not None:
                     low, high = self._ev_draw_bounds_kw(session, connector, self.last_meter_timestamp)
                     ev_low_kw.append(low)
                     ev_high_kw.append(high)
@@ -772,14 +796,18 @@ class CentralSystem:
 
         other_load_kw = None
         telemetry_age = None if self.last_meter_timestamp is None else now - self.last_meter_timestamp
-        if self.site_load_kw is not None and self.site_load_kw < 0.0:
+        if self.ct_load_kw is not None and self.ct_load_kw < 0.0:
             # Backwards clamp or export: a negative load makes available_ev_budget_kw
-            # return 0 (see the alert in _record_site_load).
-            other_load_kw, self._other_load_prev = self.site_load_kw, None
-        elif self.site_load_kw is not None:
+            # return 0 (see the alert in _set_ct_load_kw).
+            other_load_kw, self._other_load_prev = self.ct_load_kw, None
+        elif self.ct_load_kw is not None and not cfg.ct_measures_evs:
+            # The clamp is on the building only: the scaled reading IS the other loads,
+            # with no EV draw to subtract (rounded up to a watt: the safe direction).
+            other_load_kw = max(0, gateway.watts_ceil(self.ct_load_kw)) / 1000
+        elif self.ct_load_kw is not None:
             if telemetry_age is not None and telemetry_age > cfg.ct_stale_after_s:
                 self._other_load_prev = None        # start afresh once readings return
-            other_load_kw = gateway.estimate_other_load_kw(self.site_load_kw, ev_low_kw, ev_high_kw,
+            other_load_kw = gateway.estimate_other_load_kw(self.ct_load_kw, ev_low_kw, ev_high_kw,
                                                            self._other_load_prev)
             self._other_load_prev = other_load_kw
         grid_age = None if self.grid_signal_at is None else now - self.grid_signal_at

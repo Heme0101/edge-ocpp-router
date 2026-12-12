@@ -214,7 +214,9 @@ async def run(cfg, args):
     if cfg.ct_source == "shelly_modbus":
         port = cfg.ct_meter_port
         if is_loopback_host(cfg.shelly_ip):
-            shelly_sim = SimShellyPro3EM(meter.sample_kw, phase_voltage_v=phase_voltage_v(cfg))
+            # Its clamps read the building (no cars) / scale_factor; the router scales it back.
+            shelly_sim = SimShellyPro3EM(lambda: meter.clamp_kw(cfg.ct_scale_factor),
+                                         phase_voltage_v=phase_voltage_v(cfg))
             try:
                 shelly_server = await shelly_sim.start(cfg.shelly_ip, port)
             except OSError as error:

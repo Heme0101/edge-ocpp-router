@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import json
 import random
 import time
@@ -289,10 +290,24 @@ class SimSiteMeter:
     def total_kw(self):
         return self.other_kw() + sum(charger.power_w() for charger in self.chargers) / 1000.0
 
-    def sample_kw(self):
-        """A new reading of the whole site (fresh random variation): what the CT reports."""
+    def _redraw_noise(self):
         self._noise_kw = self._rng.uniform(-1.0, 1.0) * self.noise_pct / 100 * self.load_kw
+
+    def sample_kw(self):
+        """A new reading of the whole site (fresh random variation): what a CT on the
+        main feeder reports (the OCPP site meter)."""
+        self._redraw_noise()
         return self.total_kw()
+
+    def sample_building_kw(self):
+        """A new reading of the building alone, EVs excluded (fresh random variation): what
+        the Shelly's clamps measure once scaled up by ct_meter.scale_factor."""
+        self._redraw_noise()
+        return self.other_kw()
+
+    def clamp_kw(self, scale_factor):
+        """What the Shelly's clamps on part of the building read: building / scale_factor."""
+        return self.sample_building_kw() / scale_factor
 
     async def run(self, url):
         async with connect(f"{url}/{self.meter_id}", subprotocols=["ocpp1.6"], **tls_args(url, self.ssl_context),
@@ -378,8 +393,9 @@ async def main(args):
     if args.ct_source == "ocpp":
         ct = [meter.run(url)]
     elif is_loopback_host(args.shelly_ip):
-        # The simulated Shelly measures the whole site: the building plus the simulated cars.
-        sim = SimShellyPro3EM(meter.sample_kw, phase_voltage_v=args.phase_voltage)
+        # The simulated Shelly's clamps sit on part of the building: they read the building
+        # load (no cars) divided by the scale factor the router multiplies it back by.
+        sim = SimShellyPro3EM(lambda: meter.clamp_kw(args.ct_scale_factor), phase_voltage_v=args.phase_voltage)
         ct = [serve(sim, args.shelly_ip, args.shelly_port, dropout_after_s=args.ct_dropout_after)]
     else:
         print(f"CT: the physical Shelly Pro 3EM at {args.shelly_ip} measures the site; "
@@ -416,6 +432,9 @@ if __name__ == "__main__":
                              "Shelly Pro 3EM; on any other address the physical meter is used")
     parser.add_argument("--shelly-ip", default=cfg.shelly_ip)
     parser.add_argument("--shelly-port", type=int, default=cfg.ct_meter_port)
+    parser.add_argument("--ct-scale-factor", type=float, default=cfg.ct_scale_factor,
+                        help="simulated Shelly: its clamps read the building load divided by this "
+                             f"(default {cfg.ct_scale_factor:g}, ct_meter.scale_factor)")
     parser.add_argument("--phase-voltage", type=float, default=phase_voltage_v(cfg),
                         help="simulated Shelly: line-to-neutral volts")
     parser.add_argument("--site-meter-id", default=cfg.site_meter_id)
@@ -438,7 +457,10 @@ if __name__ == "__main__":
     parser.add_argument("--password-file", metavar="PATH",
                         help="JSON {id: password} for connecting with credentials (from "
                              "python -m edge_router.auth add ... --password-file PATH)")
+    args = parser.parse_args()
+    if not (math.isfinite(args.ct_scale_factor) and args.ct_scale_factor > 0):
+        parser.error("--ct-scale-factor must be a positive number")
     try:
-        asyncio.run(main(parser.parse_args()))
+        asyncio.run(main(args))
     except KeyboardInterrupt:
         pass

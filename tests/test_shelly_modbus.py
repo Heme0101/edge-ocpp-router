@@ -27,10 +27,11 @@ from test_server import Clock, make, run, site_load
 
 @pytest.fixture
 def scfg(cfg):
-    """The test site, with its CT reading from a Shelly Pro 3EM on Modbus TCP."""
+    """The test site, with its CT reading from a Shelly Pro 3EM on Modbus TCP. Scale factor
+    1, so a reading is the building load as given (tests of the scaling set it)."""
     return dataclasses.replace(cfg, ct_source="shelly_modbus", shelly_ip="127.0.0.1", shelly_port=None,
                                shelly_unit_id=1, ct_poll_interval_s=0.5, ct_timeout_s=1.0,
-                               ct_meter_stale_after_s=2.0)
+                               ct_meter_stale_after_s=2.0, ct_scale_factor=1.0)
 
 
 @pytest.fixture
@@ -569,10 +570,27 @@ def test_ocpp_meter_keeps_the_old_stale_limit(tmp_path):
     ({"timeout_s": 2.0}, "ct_meter.timeout_s"),
     ({"timeout_s": 0}, "ct_meter.timeout_s"),
     ({"timeout_s": None}, "ct_meter.timeout_s"),
+    ({"scale_factor": 0}, "ct_meter.scale_factor"),
+    ({"scale_factor": -300}, "ct_meter.scale_factor"),
+    ({"scale_factor": 10_001}, "ct_meter.scale_factor"),
+    ({"scale_factor": "300"}, "ct_meter.scale_factor"),
+    ({"scale_factor": True}, "ct_meter.scale_factor"),
+    ({"scale_factor": None}, "ct_meter.scale_factor"),
 ])
 def test_bad_ct_meter_settings(tmp_path, change, match):
     with pytest.raises(ConfigError, match=match):
         load_site_config(write_config(tmp_path, lambda m: m.update(change)))
+
+
+def test_shipped_configs_scale_the_clamps_by_300():
+    for path in (DEFAULT_CONFIG_PATH, DEMO_CONFIG_PATH):
+        cfg = load_site_config(path)
+        assert cfg.ct_scale_factor == 300.0 and not cfg.ct_measures_evs
+
+
+def test_scale_factor_is_required(tmp_path):
+    with pytest.raises(ConfigError, match=r"ct_meter: missing key\(s\) \['scale_factor'\]"):
+        load_site_config(write_config(tmp_path, lambda m: m.pop("scale_factor")))
 
 
 def test_ct_meter_section_is_required(tmp_path):
@@ -830,6 +848,7 @@ def test_state_without_a_shelly(cfg):
 def test_dashboard_page_has_the_ct_card():
     html = dashboard.DASHBOARD_HTML.read_bytes()
     for marker in (b"CT Meter Telemetry (Modbus TCP)", b'id="ct-card"', b'id="ct-phases"', b'id="ct-latency"',
+                   b'id="ct-building"', b"ct.total.building_kw", b"ct.scale_factor",
                    b'id="ct-alarm"', b'id="ct-cut-btn"', b"NEC 625.42 safe-throttle", b"/api/demo/meter-link",
                    b"renderCtMeter(s.ct_meter"):
         assert marker in html, marker
@@ -891,7 +910,7 @@ def test_safe_floor_is_enforced_to_the_watt(scfg):
     run(cycle(cs))
     for cid, session in zip(("CP_1", "CP_2"), sessions):
         power(cs, cid, session.accepted_w)
-    cs.record_ct_meter_reading(reading(480.0), 0.004)          # 476 kW + the cars' 4 kW
+    cs.record_ct_meter_reading(reading(476.0), 0.004)          # the clamps do not see the cars
     run(cycle(cs))
     assert [s.accepted_w for s in sessions] == [2000, 2000]
     clock.advance(2.1)                                         # readings stop
@@ -914,7 +933,7 @@ def test_safe_floor_cut_that_does_not_stop_the_car(scfg):
     cs.record_ct_meter_reading(reading(477.5), 0.004)          # budget 2.5 kW
     run(cycle(cs))
     power(cs, "CP_1", session.accepted_w)
-    cs.record_ct_meter_reading(reading(480.0), 0.004)
+    cs.record_ct_meter_reading(reading(477.5), 0.004)
     run(cycle(cs))
     assert session.accepted_w == 2500
     clock.advance(2.1)
@@ -938,3 +957,133 @@ def test_a_meter_that_hangs_up_is_reported_plainly():
             srv.close()
             await srv.wait_closed()
     assert run(main()) is False
+
+
+# ---------------------------------------------------------------- scale factor: the clamps measure part of the building
+
+def scaled(scfg):
+    return dataclasses.replace(scfg, ct_scale_factor=300.0)
+
+
+def two_cars_drawing(cs, watts):
+    from test_server import FakeCharger, plug, power
+    for cid in ("CP_1", "CP_2"):
+        FakeCharger(cs, cid)
+        plug(cs, cid, soc=30.0)
+        power(cs, cid, watts)
+
+
+def test_reading_is_scaled_to_the_building_and_the_cars_are_not_subtracted(scfg):
+    """0.2 kW on the clamps x 300 = a 60 kW building. The cars are not on the clamped
+    circuits, so their 20 kW is added for the site total and NOT subtracted from the
+    other loads (subtracting it would leave 40 kW and over-allocate by 20 kW)."""
+    cs, _ = make(scaled(scfg))
+    two_cars_drawing(cs, 10_000)
+    cs.record_ct_meter_reading(reading(0.2), 0.004)
+    plan = cs.plan()
+    assert cs.ct_load_kw == pytest.approx(60.0)
+    assert plan.other_load_kw == pytest.approx(60.0)
+    assert plan.site_load_kw == cs.site_load_kw == pytest.approx(80.0)
+    assert plan.decision.budget_kw == pytest.approx(600.0 - 120.0 - 60.0)
+
+
+def test_other_loads_are_rounded_up_to_a_watt(scfg):
+    cs, _ = make(scaled(scfg))
+    cs.record_ct_meter_reading(reading(0.10000001), 0.004)     # 30.000003 kW
+    assert cs.plan().other_load_kw == pytest.approx(30.001)
+
+
+def test_scale_factor_one_is_the_reading_as_is(scfg):
+    cs, _ = make(scfg)
+    two_cars_drawing(cs, 10_000)
+    cs.record_ct_meter_reading(reading(60.0), 0.004)
+    assert cs.plan().other_load_kw == pytest.approx(60.0) and cs.site_load_kw == pytest.approx(80.0)
+
+
+def test_cars_without_a_recent_reading_are_not_in_the_site_total(scfg):
+    from test_server import FakeCharger, plug, power
+    cs, clock = make(scaled(scfg))
+    FakeCharger(cs, "CP_1")
+    plug(cs, "CP_1", soc=30.0)
+    power(cs, "CP_1", 7_000)
+    clock.advance(scfg.telemetry_stale_after_s + 1)
+    cs.record_ct_meter_reading(reading(0.2), 0.004)
+    assert cs.site_load_kw == pytest.approx(60.0)
+
+
+def test_over_panel_counts_the_building_and_the_cars(scfg, caplog):
+    """585 kW of building is under the 600 kW panel limit alone, over it with 20 kW of cars."""
+    cs, _ = make(scaled(scfg))
+    with caplog.at_level(logging.WARNING, logger="edge_ocpp_router"):
+        cs.record_ct_meter_reading(reading(1.95), 0.004)
+    assert "panel limit" not in caplog.text
+    two_cars_drawing(cs, 10_000)
+    with caplog.at_level(logging.WARNING, logger="edge_ocpp_router"):
+        cs.record_ct_meter_reading(reading(1.95), 0.004)
+    assert "the site draws 605.0 kW, above the 600.0 kW panel limit" in caplog.text
+    assert cs.plan().decision.budget_kw == 0.0
+
+
+def test_a_negative_clamp_reading_is_scaled_and_alerts(scfg, caplog):
+    cs, _ = make(scaled(scfg))
+    two_cars_drawing(cs, 10_000)
+    with caplog.at_level(logging.WARNING, logger="edge_ocpp_router"):
+        cs.record_ct_meter_reading(reading(-0.05), 0.004)
+    assert cs.site_load_kw == pytest.approx(5.0)       # with the cars the site is positive; the CT is not
+    assert "the CT reads -15.0 kW (negative)" in caplog.text
+    assert cs.plan().decision.budget_kw == 0.0
+    with caplog.at_level(logging.WARNING, logger="edge_ocpp_router"):
+        cs.record_ct_meter_reading(reading(0.1), 0.004)
+    assert "the CT reads positive again (30.0 kW)" in caplog.text
+
+
+def test_the_ocpp_site_meter_is_never_scaled(cfg):
+    """The OCPP site meter is on the main feeder: the whole site, cars included, as is."""
+    from test_server import FakeCharger, plug, power, site_load
+    cs, _ = make(dataclasses.replace(cfg, ct_scale_factor=300.0))
+    assert cfg.ct_measures_evs
+    FakeCharger(cs, "SITE_METER")
+    FakeCharger(cs, "CP_1")
+    plug(cs, "CP_1", soc=30.0)
+    power(cs, "CP_1", 10_000)
+    site_load(cs, 100.0)
+    plan = cs.plan()
+    assert cs.ct_load_kw == cs.site_load_kw == pytest.approx(100.0)
+    assert plan.other_load_kw == pytest.approx(90.0)
+
+
+def test_state_shows_the_scaled_building_load(scfg):
+    cs, _ = make(scaled(scfg))
+    cs.record_ct_meter_reading(reading(0.15), 0.004)
+    cs.plan()
+    state = strict_json(dashboard.build_state(cs))
+    ct = state["ct_meter"]
+    assert ct["scale_factor"] == 300.0
+    assert ct["total"]["power_kw"] == pytest.approx(0.15) and ct["total"]["building_kw"] == pytest.approx(45.0)
+    assert state["site"]["site_load_kw"] == pytest.approx(45.0)
+
+
+class _DrawingCharger:
+    def power_w(self):
+        return 7_000.0
+
+
+def test_simulated_clamps_read_the_building_without_the_cars_divided_by_the_scale_factor():
+    meter = SimSiteMeter("SITE_METER", 420.0, chargers=[_DrawingCharger()], quiet=True)
+    assert meter.sample_kw() == pytest.approx(427.0)          # main feeder: cars included
+    assert meter.sample_building_kw() == pytest.approx(420.0)
+    assert meter.clamp_kw(300.0) == pytest.approx(1.4)
+    sim = SimShellyPro3EM(lambda: meter.clamp_kw(300.0), phase_voltage_v=277.0, voltage_noise_v=0.0)
+    r = sm.decode_reading(*sim_blocks(sim), low_word_first=True)
+    assert r.total_power_w * 300.0 / 1000.0 == pytest.approx(420.0, rel=1e-5)
+
+
+def test_simulated_meter_round_trip_through_the_router(scfg):
+    """The simulator divides by the scale factor and the router multiplies it back: the
+    router's other loads are the simulated building's, with the cars kept out."""
+    cfg = scaled(scfg)
+    meter = SimSiteMeter("SITE_METER", 333.0, chargers=[_DrawingCharger()], quiet=True)
+    sim = SimShellyPro3EM(lambda: meter.clamp_kw(cfg.ct_scale_factor), phase_voltage_v=277.0)
+    cs, _ = make(cfg)
+    cs.record_ct_meter_reading(sm.decode_reading(*sim_blocks(sim), low_word_first=True), 0.004)
+    assert cs.plan().other_load_kw == pytest.approx(333.0, abs=0.01)
