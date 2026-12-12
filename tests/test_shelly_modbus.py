@@ -1087,3 +1087,85 @@ def test_simulated_meter_round_trip_through_the_router(scfg):
     cs, _ = make(cfg)
     cs.record_ct_meter_reading(sm.decode_reading(*sim_blocks(sim), low_word_first=True), 0.004)
     assert cs.plan().other_load_kw == pytest.approx(333.0, abs=0.01)
+
+
+# ---------------------------------------------------------------- demo HVAC spike with a physical Shelly
+
+def physical_demo(scfg):
+    """The demo polling a PHYSICAL Shelly (non-loopback IP), clamps scaled by 300."""
+    cfg = dataclasses.replace(scaled(scfg), shelly_ip="10.0.0.230")
+    cs, clock = make(cfg)
+    meter = SimSiteMeter("SITE_METER", 420.0, quiet=True)
+    return cs, clock, meter, DemoController(cs, meter, shelly_sim=None)
+
+
+def test_hvac_spike_on_a_physical_meter_takes_the_cars_to_zero(scfg, caplog):
+    """A 1.5 kW hair dryer on the clamps x 300 = a 450 kW building; + the 150 kW HVAC
+    spike = 600 kW, the whole panel: nothing is left for the EVs (the 120 kW margin is
+    already gone), so every car is cut to 0 W."""
+    from test_server import FakeCharger, cycle, plug, power
+    cs, clock, meter, demo = physical_demo(scfg)
+    assert demo.spike_on_physical_meter and demo.state()["spike_on_physical_meter"]
+    for cid, soc in (("CP_1", 20.0), ("CP_2", 40.0), ("CP_3", 60.0)):
+        FakeCharger(cs, cid)
+        plug(cs, cid, soc=soc)
+    sessions = [cs.chargers[c].connector(1).session for c in ("CP_1", "CP_2", "CP_3")]
+    cs.record_ct_meter_reading(reading(1.5), 0.004)                # hair dryer: 450 kW building
+    run(cycle(cs))
+    assert cs.last_plan.decision.budget_kw == pytest.approx(30.0)
+    assert sum(s.accepted_w for s in sessions) == 30_000
+    for cid, s in zip(("CP_1", "CP_2", "CP_3"), sessions):
+        power(cs, cid, s.accepted_w)
+
+    with caplog.at_level(logging.WARNING, logger="edge_ocpp_router"):
+        demo.spike()
+        cs.record_ct_meter_reading(reading(1.5), 0.004)            # the next poll
+    assert "added to the physical meter's building load" in caplog.text
+    assert cs.ct_load_kw == pytest.approx(600.0)
+    run(cycle(cs))
+    assert cs.last_plan.other_load_kw == pytest.approx(600.0)
+    assert cs.last_plan.decision.budget_kw == 0.0
+    assert [s.accepted_w for s in sessions] == [0, 0, 0]
+    state = strict_json(dashboard.build_state(cs))
+    assert state["ct_meter"]["simulated_extra_kw"] == 150.0
+    assert state["ct_meter"]["total"]["building_kw"] == pytest.approx(450.0)   # the clamps' own share
+
+    meter.spike_until = time.monotonic() - 1.0                     # the spike ends
+    cs.record_ct_meter_reading(reading(1.5), 0.004)
+    run(cycle(cs))
+    assert cs.ct_load_kw == pytest.approx(450.0) and cs.last_plan.decision.budget_kw == pytest.approx(30.0)
+    assert strict_json(dashboard.build_state(cs))["ct_meter"]["simulated_extra_kw"] == 0.0
+
+
+def test_spike_reaches_the_router_through_the_simulated_meter_once(scfg):
+    """With the simulated Shelly the spike is in the clamp reading already: no extra hook,
+    so it is not counted twice."""
+    cfg = scaled(scfg)
+    cs, _ = make(cfg)
+    meter = SimSiteMeter("SITE_METER", 420.0, quiet=True)
+    sim = SimShellyPro3EM(lambda: meter.clamp_kw(cfg.ct_scale_factor), phase_voltage_v=277.0)
+    demo = DemoController(cs, meter, shelly_sim=sim)
+    assert not demo.spike_on_physical_meter and cs.simulated_extra_load_kw is None
+    demo.spike()
+    cs.record_ct_meter_reading(sm.decode_reading(*sim_blocks(sim), low_word_first=True), 0.004)
+    assert cs.ct_load_kw == pytest.approx(570.0, abs=0.01)
+
+
+def test_spike_hook_is_not_used_with_the_ocpp_meter(cfg):
+    cs, _ = make(cfg)
+    demo = DemoController(cs, SimSiteMeter("SITE_METER", 420.0, quiet=True))
+    assert not demo.spike_on_physical_meter and cs.simulated_extra_load_kw is None
+    assert "simulated_extra_kw" not in strict_json(dashboard.build_state(cs))["ct_meter"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -5.0, True, "150", None])
+def test_a_bad_simulated_extra_load_is_ignored(scfg, bad):
+    cs, _ = make(scaled(scfg))
+    cs.simulated_extra_load_kw = lambda: bad
+    cs.record_ct_meter_reading(reading(1.5), 0.004)
+    assert cs.ct_load_kw == pytest.approx(450.0)
+
+
+def test_dashboard_shows_the_simulated_spike_on_the_ct_card():
+    html = dashboard.DASHBOARD_HTML.read_bytes()
+    assert b"ct.simulated_extra_kw" in html and b"HVAC spike (simulated)" in html

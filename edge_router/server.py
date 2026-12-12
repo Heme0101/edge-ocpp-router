@@ -14,6 +14,7 @@ import asyncio
 import itertools
 import json
 import logging
+import math
 import time
 import uuid
 from collections import deque
@@ -253,6 +254,9 @@ class CentralSystem:
                          if cfg.ct_source == "shelly_modbus" else None)
         self._stale_watchdog: asyncio.TimerHandle | None = None
         self._ignoring_ocpp_meter = False
+        # Demo only: () -> kW of simulated building load (the HVAC spike button) added to a
+        # PHYSICAL Shelly's scaled reading, which cannot see the simulated building.
+        self.simulated_extra_load_kw = None
         self.savings = gateway.SavingsTracker(cfg, max_gap_s=max(10.0, 3 * cfg.allocation_interval_s))
         self._handlers = {
             "BootNotification": self._on_boot,
@@ -548,8 +552,19 @@ class CentralSystem:
         if self.ct_meter is None:
             raise RuntimeError("ct_meter.source is not shelly_modbus")
         self.ct_meter.record_reading(reading, latency_s, base=base, low_word_first=low_word_first)
-        self._set_ct_load_kw(reading.total_power_w / 1000.0 * self.cfg.ct_scale_factor)
+        self._set_ct_load_kw(reading.total_power_w / 1000.0 * self.cfg.ct_scale_factor
+                             + self.simulated_extra_kw())
         self._arm_stale_watchdog()
+
+    def simulated_extra_kw(self) -> float:
+        """The demo's simulated load on top of the physical meter's reading (0 without one).
+        Anything other than a finite, non-negative number is ignored."""
+        if self.simulated_extra_load_kw is None:
+            return 0.0
+        kw = self.simulated_extra_load_kw()
+        if isinstance(kw, bool) or not isinstance(kw, (int, float)) or not math.isfinite(kw) or kw < 0:
+            return 0.0
+        return float(kw)
 
     def record_ct_meter_failure(self, error: BaseException):
         """A Modbus poll that produced no usable reading. Changes nothing else: the last

@@ -190,7 +190,8 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
             "stale_after_s": cfg.ct_stale_after_s,
             "source": cfg.ct_source,
         },
-        "ct_meter": (cs.ct_meter.snapshot() if cs.ct_meter is not None
+        "ct_meter": (dict(cs.ct_meter.snapshot(), simulated_extra_kw=_num(cs.simulated_extra_kw()))
+                     if cs.ct_meter is not None
                      else {"enabled": False, "source": cfg.ct_source, "meter_id": cfg.site_meter_id}),
         "peak": {
             "active": cs.peak_active(wall),

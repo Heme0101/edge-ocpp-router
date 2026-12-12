@@ -283,8 +283,12 @@ class SimSiteMeter:
             return False
         return (time.monotonic() - self._started) % (2 * self.hvac_period_s) < self.hvac_period_s
 
+    def spike_now_kw(self):
+        """The spike's kW while it lasts, else 0."""
+        return self.spike_kw if self.spike_remaining_s() > 0.0 else 0.0
+
     def other_kw(self):
-        spike = self.spike_kw if self.spike_remaining_s() > 0.0 else 0.0
+        spike = self.spike_now_kw()
         return max(0.0, self.load_kw + (self.hvac_kw if self.hvac_on() else 0.0) + spike + self._noise_kw)
 
     def total_kw(self):

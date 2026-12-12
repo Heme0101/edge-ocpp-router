@@ -7,7 +7,9 @@ dashboard with demo controls, all in one process.
                                             with: python -m edge_router.tls dev-certs)
 
 The dashboard's controls change the SIMULATED building: the base (non-EV) load, a
-temporary HVAC spike, and the tariff peak window. The controller is not told about any
+temporary HVAC spike, and the tariff peak window. With a physical Shelly (a non-loopback
+ct_meter.shelly_ip) the real clamps measure the building, so the base load does nothing,
+and the HVAC spike is added on top of the meter's scaled reading. The controller is not told about any
 of it directly; it sees only what the simulated CT meter reports, exactly as on a real
 site, and throttles the chargers from that.
 
@@ -55,6 +57,12 @@ class DemoController:
                  spike_kw=150.0, spike_s=30.0, ocpp_url=None, client_ssl=None, shelly_sim=None):
         self.cs, self.meter = cs, meter
         self.shelly_sim = shelly_sim        # SimShellyPro3EM, or None (OCPP meter / physical Shelly)
+        # A physical Shelly measures the real clamps, not the simulated building, so the
+        # HVAC spike is added to its scaled reading instead (the simulated meter and the
+        # OCPP meter already include it).
+        self.spike_on_physical_meter = cs.ct_meter is not None and shelly_sim is None
+        if self.spike_on_physical_meter:
+            cs.simulated_extra_load_kw = meter.spike_now_kw
         self.max_base_load_kw, self.spike_kw, self.spike_s = max_base_load_kw, spike_kw, spike_s
         self.ocpp_url, self.client_ssl = ocpp_url, client_ssl   # for the intrusion test
         self.rogue_test_running = False
@@ -71,7 +79,8 @@ class DemoController:
 
     def spike(self):
         self.meter.start_spike(self.spike_kw, self.spike_s)
-        server.log.warning("demo: simulated %.0f kW HVAC spike for %.0f s", self.spike_kw, self.spike_s)
+        server.log.warning("demo: simulated %.0f kW HVAC spike for %.0f s%s", self.spike_kw, self.spike_s,
+                           ", added to the physical meter's building load" if self.spike_on_physical_meter else "")
 
     def toggle_peak(self):
         self.set_peak(not self.cs.peak_active(self.cs.wall_clock()))
@@ -159,6 +168,7 @@ class DemoController:
             "spike_kw": self.spike_kw,
             "spike_s": self.spike_s,
             "spike_remaining_s": round(self.meter.spike_remaining_s(), 1),
+            "spike_on_physical_meter": self.spike_on_physical_meter,
             "simulated_other_load_kw": round(self.meter.other_kw(), 3),
             "rogue_charger_id": ROGUE_CHARGER_ID,
             "rogue_test_running": self.rogue_test_running,

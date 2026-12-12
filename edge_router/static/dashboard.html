@@ -444,7 +444,9 @@ function renderCtMeter(ct, tele, site, demo) {
   box.classList.toggle("x-dim", state !== "ok");
   $("ct-total").textContent = ct.total ? fmtNum(ct.total.power_kw, 3, "kW") : "—";
   $("ct-scale-label").textContent = `Building load (clamp × ${ct.scale_factor})`;
-  $("ct-building").textContent = ct.total ? fmtNum(ct.total.building_kw, 1, "kW") : "—";
+  $("ct-building").textContent = !ct.total ? "—" : ct.simulated_extra_kw > 0
+    ? `${fmtNum(ct.total.building_kw, 1, "kW")} + ${fmtNum(ct.simulated_extra_kw, 0, "kW")} HVAC spike (simulated)`
+    : fmtNum(ct.total.building_kw, 1, "kW");
   $("ct-latency").textContent = ct.latency_ms === null ? "—" : `${ct.latency_ms.toFixed(1)} ms (avg ${ct.latency_avg_ms.toFixed(1)})`;
   $("ct-age").textContent = ct.age_s === null ? "—" : `${ct.age_s.toFixed(1)} s ago (limit ${ct.stale_after_s} s)`;
   $("ct-polls").textContent = `${ct.polls_ok.toLocaleString()} / ${ct.polls_failed.toLocaleString()}`;
