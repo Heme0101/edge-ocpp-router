@@ -348,7 +348,8 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 6. **Priority.** If the car reports SoC: below 30 % → 3.0, below 80 % → 1.5, below 100 % →
    0.5, full → 0. If it reports no SoC: kWh delivered this session below 10 → 3.0,
    10–30 → 1.5, above 30 → 0.5.
-7. **Split.** The budget is shared by weight in **exact integer watts**. Weights are
+7. **Split.** The budget is shared by weight in **exact integer watts** (with 208 V
+   line-to-line chargers, under a per-conductor limit too: see "Phase-pair balancing"). Weights are
    Python `Fraction`s, so no binary floating-point error enters a share, and every share
    is rounded down. No car gets more than `max_charger_kw`, and any excess is
    redistributed. A share below `min_charger_kw` becomes 0 W and its power goes to the
@@ -358,6 +359,57 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 8. **Taper reclaim.** A car that has been allowed to charge for `taper_grace_s` but
    draws under `taper_threshold_w` is capped at `min_charger_kw`. The freed power goes
    to the other cars, and the car gets its full share back as soon as it draws again.
+
+## Phase-pair balancing (208 V line-to-line)
+
+On a 3-phase 208Y/120 V service, a 208 V charger is wired across two of the three
+conductors (L1-L2, L2-L3 or L3-L1) and draws the same current on both. Breakers trip per
+conductor, so a site can overload L1 while the total kW is fine: ten chargers all on
+L1-L2 draw 480 A on L1 and L2 and nothing on L3. The router therefore holds **every
+conductor** to its own limit, as well as holding the total EV power to the budget.
+
+* **When it applies.** `electrical_service.phases` is 3 and `chargers.voltage_v` equals
+  `electrical_service.voltage_v` (the shipped site: 208 V chargers on 208 V service).
+  Anywhere else, e.g. the demo's 208 V chargers behind a step-down transformer on a 480 V
+  service, the CT and the main breaker do not see the chargers' conductors, so only the
+  total kW is managed, exactly as before.
+* **Limit per conductor:** `main_breaker_a × 0.8` (the NEC's 125 % rule for continuous
+  loads; × 1.0 for a 100 %-rated breaker), or the transformer's full-load current if that
+  is lower. 400 A breaker → **320 A** on each of L1, L2, L3.
+* **Which pair each charger is on:** `chargers.phase_pairs`, e.g.
+  `{"CP_1": "L1-L2", "CP_2": "L2-L3", "CP_3": "L3-L1"}`. A charger not listed (or listed
+  as `null`) is **assumed** to follow the usual rotation by the number at the end of its
+  id: CP_1 → L1-L2, CP_2 → L2-L3, CP_3 → L3-L1, CP_4 → L1-L2, and so on. The assumption
+  is logged once per charger. It never depends on connection order, so it does not change
+  across restarts. Listing pairs on a site where balancing does not apply is a config
+  error.
+* **Non-EV current on each conductor**, at the last CT reading:
+  * the OCPP site meter's `Current.Import` for L1, L2 and L3, minus the cars' own current
+    on each conductor (their lower bound, so the building is never under-counted);
+  * a Shelly with `scale_factor` 1 (clamps on all three conductors): its own per-phase
+    currents;
+  * a **scaled** Shelly (the desk demo: one clamp × 300), or a meter without per-phase
+    current: the non-EV kW spread evenly, as a balanced load at the worst power factor.
+    A desk clamp's own phase says nothing about how the building is spread, so it can't
+    starve one pair;
+  * no usable reading: 0 A. The budget is then the safe floor, far below any limit.
+* **Allocation.** Each charger's current, its watts ÷ the charger voltage, counts on
+  **both** of its conductors. The split is weighted max-min fair ("water-filling"):
+  * every car rises in proportion to its priority weight until it reaches its cap, the
+    total budget runs out, or one of its conductors is full;
+  * a full conductor holds back only the cars on it, and the rest keep rising. A load on
+    L1 alone caps the L1-L2 and L3-L1 chargers, while L2-L3 chargers keep full power;
+  * a car whose share falls below `min_charger_kw` sits out, lowest priority first, and
+    the others are re-shared.
+
+  With room on every conductor, the result is identical to the split without phases.
+* **The same safety rules as the total.** Raises are only granted from headroom on
+  **both** conductors while every other car may still draw its committed limit. Cuts go
+  out at once. A small cut is only held back if its conductors stay within their limit.
+  An offline or uncontrollable car's reserve counts on its own two conductors.
+* **Visibility.** A conductor that holds cars back is logged once per episode. The
+  dashboard's `/api/state` has a `phases` section (building, EV and total amps per
+  conductor, and the limit), and each charger card has its `phase_pair`.
 
 ## Throttling sharply without tripping a breaker
 
@@ -672,6 +724,7 @@ bounds catch cents typed as dollars.
 | `chargers.taper_threshold_w` | 100.0 | Below this measured draw, a car counts as tapered. |
 | `chargers.taper_grace_s` | 30.0 | Ramp-up time before a car can count as tapered. |
 | `chargers.offline_session_timeout_s` | 300.0 | How long an offline charger's limit stays reserved. |
+| `chargers.phase_pairs` (optional) | `{}` | Charger id → `"L1-L2"`, `"L2-L3"` or `"L3-L1"`: the conductors each 208 V charger is wired across. Unlisted chargers are assumed to rotate by id number. Only for line-to-line chargers on a 3-phase service (see "Phase-pair balancing"). |
 | `telemetry.stale_after_s` | 15.0 | OCPP site meter: CT reading age after which the budget drops to the floor. |
 | `telemetry.stale_floor_kw` | 2.0 | Total EV budget on stale telemetry (~9.6 A at 208 V). |
 | `telemetry.ct_accuracy_pct` | 1.0 | The CT meter's accuracy class. Cuts within it may be held, site-wide (800 W here). |
@@ -745,9 +798,19 @@ This is engineering guidance, not legal advice. The authority having jurisdictio
   saw the chargers would count their draw as building load: safe, but it wastes capacity.
   The scaled reading is only as good as the factor: if the rest of the building does not
   move with the clamped circuits, the estimate is off by the difference.
-* **Phase balance is not managed.** Breakers trip per phase, but the budget is in total
-  kW. On a 3-phase service, wire single-phase chargers across rotating phase pairs, and
-  size `safety_margin_kw` for the worst imbalance.
+* **Phase-pair balancing applies only to line-to-line chargers on the measured service.**
+  On a 208Y/120 V service with 208 V chargers, each charger sits across L1-L2, L2-L3 or
+  L3-L1, and every conductor is held to 80 % of the main breaker's rating (see
+  "Phase-pair balancing"). On other sites, such as the demo's 208 V chargers behind a
+  transformer on a 480 V service, only the total kW is managed: size `safety_margin_kw`
+  for the worst imbalance there.
+* **A charger's phase pair is assumed unless configured.** A charger missing from
+  `chargers.phase_pairs` is assumed to follow the installer rotation by the number in
+  its id (a warning is logged once). If the real wiring differs, the wrong conductors are
+  protected. Enter the actual wiring for a real installation.
+* **Per-conductor current is added arithmetically.** A charger's current is counted in
+  full on both of its conductors. On a balanced 3-phase load the real line current is
+  only √3/2 ≈ 87 % of that, so the limit errs on the safe side by up to about 15 %.
 * **On-site generation (solar) is not supported.** A negative CT reading is treated as a
   fault (EV budget 0), as described above.
 * **The grid signal poller is a stub.** It makes no network call and reports "no signal",

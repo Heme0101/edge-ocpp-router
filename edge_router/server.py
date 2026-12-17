@@ -24,7 +24,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from edge_router import gateway, pricing, shelly_modbus
-from edge_router.config import DEFAULT_CONFIG_PATH, ConfigError, SiteConfig, is_loopback_host, load_site_config
+from edge_router.config import (DEFAULT_CONFIG_PATH, PHASE_PAIRS, PHASES, ConfigError, SiteConfig, is_loopback_host,
+                                 load_site_config)
 from edge_router.ocpp_meter import MeterReading, parse_data_transfer, parse_meter_values, to_number
 
 log = logging.getLogger("edge_ocpp_router")
@@ -170,6 +171,13 @@ class Plan:
     sessions: dict                          # (charger_id, connector_id) -> Session
     tapered: set
     in_peak: bool = False                   # a tariff peak window is in effect
+    # Phase-pair balancing (cfg.phase_balancing), else None. Amps per conductor:
+    # phase_building_a = everything that is not an EV; phase_ev_a = the EV targets plus
+    # what is reserved for offline / uncontrollable cars, at the charger voltage.
+    phase_pairs: dict | None = None         # (charger_id, connector_id) -> "L1-L2" etc.
+    phase_limit_a: float | None = None
+    phase_building_a: dict | None = None
+    phase_ev_a: dict | None = None
 
 
 class SecurityMonitor:
@@ -229,6 +237,12 @@ class CentralSystem:
         self.ct_load_kw: float | None = None
         self.site_load_kw: float | None = None
         self.last_meter_timestamp: float | None = None     # monotonic time of last CT reading
+        # Current on each conductor (L1, L2, L3) at the last CT reading, when the meter
+        # reports it: the OCPP site meter (whole site), or an unscaled Shelly (building
+        # only). None: per-phase load is estimated from the kW (see _phase_building_a).
+        self.ct_phase_current_a: tuple | None = None
+        self._phase_pair_assumed: set = set()       # chargers warned about an assumed pair
+        self._full_phases: tuple = ()               # conductors at their limit, last cycle
         self._wake: asyncio.Event | None = None
         self._over_panel = False
         self._other_load_prev: float | None = None     # last other-loads estimate (kW)
@@ -542,6 +556,7 @@ class CentralSystem:
         if reading.power_w is None:
             log.warning("site meter sent MeterValues without a readable Power.Active.Import; ignored")
             return
+        self.ct_phase_current_a = reading.phase_current_a
         self._set_ct_load_kw(reading.power_w / 1000.0)
 
     def record_ct_meter_reading(self, reading: shelly_modbus.ShellyReading, latency_s: float, *,
@@ -552,8 +567,17 @@ class CentralSystem:
         if self.ct_meter is None:
             raise RuntimeError("ct_meter.source is not shelly_modbus")
         self.ct_meter.record_reading(reading, latency_s, base=base, low_word_first=low_word_first)
-        self._set_ct_load_kw(reading.total_power_w / 1000.0 * self.cfg.ct_scale_factor
-                             + self.simulated_extra_kw())
+        extra_kw = self.simulated_extra_kw()
+        if self.cfg.ct_scale_factor == 1.0 and len(reading.phases) == 3:
+            # Clamps on all three conductors, unscaled: their own per-phase currents, with
+            # any simulated load spread evenly (a balanced 3-phase load).
+            extra_a = self._balanced_phase_a(extra_kw)
+            self.ct_phase_current_a = tuple(max(0.0, phase.current_a) + extra_a for phase in reading.phases)
+        else:
+            # Scaled (e.g. one desk clamp x 300): the clamped circuit's phase says nothing
+            # about how the whole building is spread, so it is taken as balanced.
+            self.ct_phase_current_a = None
+        self._set_ct_load_kw(reading.total_power_w / 1000.0 * self.cfg.ct_scale_factor + extra_kw)
         self._arm_stale_watchdog()
 
     def simulated_extra_kw(self) -> float:
@@ -601,6 +625,46 @@ class CentralSystem:
                     continue
                 total_w += max(0.0, session.power_w)
         return total_w / 1000.0
+
+    def _balanced_phase_a(self, kw: float) -> float:
+        """Current on each conductor if `kw` is a balanced 3-phase load at the service
+        voltage and the worst expected power factor (the safe side: more current)."""
+        cfg = self.cfg
+        return max(0.0, kw) * 1000 / (math.sqrt(3) * cfg.service_voltage_v * cfg.min_power_factor)
+
+    def _phase_building_a(self, other_load_kw, ev_low_w, pairs, telemetry_stale) -> dict:
+        """{conductor: A} of everything that is not an EV, at the last CT reading.
+
+        - no usable reading (stale, missing, negative): 0 per conductor; the EV budget is
+          then the safe floor (or 0), far below any conductor's limit;
+        - an unscaled Shelly with all three clamps: its per-phase currents (building only);
+        - the OCPP site meter with per-phase currents: each conductor's current minus the
+          cars' current on it (their lower bound, so the building is never under-counted);
+        - otherwise (a scaled Shelly, or a meter that reports no per-phase current): the
+          non-EV load spread evenly, as a balanced 3-phase load.
+        """
+        if telemetry_stale or other_load_kw is None or self.ct_load_kw is None or self.ct_load_kw < 0.0:
+            return {phase: 0.0 for phase in PHASES}
+        measured = self.ct_phase_current_a
+        if measured is None:
+            each = self._balanced_phase_a(other_load_kw)
+            return {phase: each for phase in PHASES}
+        building = dict(zip(PHASES, measured))
+        if self.cfg.ct_measures_evs:
+            for key, watts in ev_low_w.items():
+                for phase in PHASE_PAIRS[pairs[key]]:
+                    building[phase] -= watts / self.cfg.charger_voltage_v
+        return {phase: max(0.0, amps) for phase, amps in building.items()}
+
+    def _phase_pair(self, charger_id: str) -> str:
+        """The charger's phase pair; the first time an assumed one is used, say so."""
+        pair = self.cfg.phase_pair_for(charger_id)
+        if not self.cfg.phase_pair_configured(charger_id) and charger_id not in self._phase_pair_assumed:
+            self._phase_pair_assumed.add(charger_id)
+            log.warning("%s is not in chargers.phase_pairs: ASSUMING it is wired across %s (installer "
+                        "rotation by charger number). Add its actual wiring to the config, or its "
+                        "conductors may be protected against the wrong load", charger_id, pair)
+        return pair
 
     def _set_ct_load_kw(self, kw: float):
         self.ct_load_kw = kw
@@ -790,7 +854,9 @@ class CentralSystem:
         self._expire_offline_sessions(now)
         max_w = gateway.watts_floor(cfg.max_charger_kw)
 
+        balancing = cfg.phase_balancing
         reserved_w, sessions, ev_low_kw, ev_high_kw = 0, {}, [], []
+        pairs, ev_low_w, reserved_phase_w = {}, {}, {phase: 0 for phase in PHASES}
         for charger in self.chargers.values():
             if charger.charger_id == cfg.site_meter_id:
                 continue
@@ -798,16 +864,26 @@ class CentralSystem:
                 session = connector.session
                 if session is None or session.charging_stopped:
                     continue
+                key = (charger.charger_id, connector_id)
+                if balancing:
+                    pairs[key] = self._phase_pair(charger.charger_id)
                 if cfg.ct_measures_evs and self.last_meter_timestamp is not None:
                     low, high = self._ev_draw_bounds_kw(session, connector, self.last_meter_timestamp)
                     ev_low_kw.append(low)
                     ev_high_kw.append(high)
+                    ev_low_w[key] = low * 1000
+                reserve = None
                 if session.uncontrollable:
-                    reserved_w += max_w                 # it may draw anything up to the cap
+                    reserve = max_w                     # it may draw anything up to the cap
                 elif not charger.online:
-                    reserved_w += self._committed_w(session)   # its last profile still applies
+                    reserve = self._committed_w(session)   # its last profile still applies
                 elif connector.status != "Faulted":
-                    sessions[(charger.charger_id, connector_id)] = session
+                    sessions[key] = session
+                if reserve is not None:
+                    reserved_w += reserve
+                    if balancing:
+                        for phase in PHASE_PAIRS[pairs[key]]:
+                            reserved_phase_w[phase] += reserve
 
         other_load_kw = None
         telemetry_age = None if self.last_meter_timestamp is None else now - self.last_meter_timestamp
@@ -837,19 +913,60 @@ class CentralSystem:
         caps = {key: cfg.min_charger_kw for key in tapered}
         budget_w = gateway.watts_floor(decision.budget_kw)
         arrival = {key: s.plugged_in_mono for key, s in sessions.items()}
-        allocations = gateway.allocate_power(weights, max(0, budget_w - reserved_w) / 1000, cfg, caps,
-                                             arrival)
+        phase_args, building_a, room_w = {}, None, None
+        if balancing:
+            # Each conductor's room for charger power: (limit - non-EV current) x the
+            # charger voltage, rounded down to a watt.
+            building_a = self._phase_building_a(other_load_kw, ev_low_w, pairs, decision.telemetry_stale)
+            room_w = {phase: max(0, gateway.watts_floor(
+                (cfg.max_phase_current_a - building_a[phase]) * cfg.charger_voltage_v / 1000))
+                for phase in PHASES}
+            phase_args = {"phase_pairs": {key: PHASE_PAIRS[pairs[key]] for key in sessions},
+                          "phase_room_w": room_w, "reserved_phase_w": reserved_phase_w}
+        allocations = gateway.allocate_power(
+            weights, max(0, budget_w - reserved_w) / 1000, cfg, caps, arrival,
+            **({} if not balancing else {
+                "phase_pairs": phase_args["phase_pairs"],
+                "phase_room_w": {phase: max(0, room_w[phase] - reserved_phase_w[phase]) for phase in PHASES}}))
         targets_w = {key: gateway.watts_floor(kw) for key, kw in allocations.items()}
         committed_w = {key: self._committed_w(s) for key, s in sessions.items()}
         send_w = gateway.transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, weights,
-                                                gateway.watts_ceil(cfg.min_charger_kw))
+                                                gateway.watts_ceil(cfg.min_charger_kw), **phase_args)
         accepted_w = {key: s.accepted_w for key, s in sessions.items()}
         # Holding a cut within the CT's accuracy only makes sense against a CT reading:
         # on stale telemetry the safe floor is enforced to the watt.
         tolerance_w = 0 if decision.telemetry_stale else gateway.watts_floor(cfg.ct_tolerance_kw)
-        send_w = gateway.hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w)
-        return Plan(decision, self.site_load_kw, other_load_kw, reserved_w, targets_w, send_w,
+        send_w = gateway.hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w, **phase_args)
+        plan = Plan(decision, self.site_load_kw, other_load_kw, reserved_w, targets_w, send_w,
                     sessions, tapered, in_peak)
+        if balancing:
+            ev_w = gateway.phase_load_w(targets_w, phase_args["phase_pairs"], PHASES, reserved_phase_w)
+            plan.phase_pairs = {key: pairs[key] for key in sessions}
+            plan.phase_limit_a = cfg.max_phase_current_a
+            plan.phase_building_a = building_a
+            plan.phase_ev_a = {phase: ev_w[phase] / cfg.charger_voltage_v for phase in PHASES}
+            self._log_full_phases(plan, room_w, ev_w, gateway.watts_ceil(cfg.min_charger_kw))
+        return plan
+
+    def _log_full_phases(self, plan: Plan, room_w: dict, ev_w: dict, min_w: int):
+        """Log, once per change, the conductors that are holding cars back: too little room
+        left for another car's minimum while a car on them gets less than the most a car
+        may take."""
+        max_w = gateway.watts_floor(self.cfg.max_charger_kw)
+        full = tuple(phase for phase in PHASES
+                     if room_w[phase] - ev_w[phase] < min_w
+                     and any(phase in PHASE_PAIRS[plan.phase_pairs[key]] and watts < max_w
+                             for key, watts in plan.targets_w.items()))
+        if full != self._full_phases:
+            if full:
+                log.warning("conductor%s %s at the %.0f A per-phase limit: chargers wired across %s held "
+                            "back (building %s)", "s" if len(full) > 1 else "", ", ".join(full),
+                            plan.phase_limit_a,
+                            ", ".join(pair for pair, both in PHASE_PAIRS.items() if set(both) & set(full)),
+                            ", ".join(f"{p} {plan.phase_building_a[p]:.0f} A" for p in PHASES))
+            else:
+                log.info("every conductor back under its %.0f A per-phase limit", plan.phase_limit_a)
+            self._full_phases = full
 
     def _ev_draw_bounds_kw(self, session: Session, connector: Connector, t_ct: float):
         """(low, high): bounds on this car's draw at the instant the CT reading was taken.

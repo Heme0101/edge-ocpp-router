@@ -10,6 +10,7 @@ import ipaddress
 import json
 import math
 import re
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -39,6 +40,10 @@ _SCHEMA = {
 _OPTIONAL = {
     "tariff": {"peak_demand_rate_per_kw", "peak_energy_rate_per_kwh", "offpeak_energy_rate_per_kwh"},
 }
+# Optional keys that stand alone.
+_OPTIONAL_SINGLE = {
+    "chargers": {"phase_pairs"},
+}
 # Sanity bounds that catch unit mistakes (cents typed as dollars). PG&E commercial
 # demand charges are tens of $/kW-month and energy rates tens of cents per kWh.
 MAX_DEMAND_RATE_PER_KW = 200.0
@@ -66,6 +71,13 @@ MAX_CT_STALE_S = 60.0
 # load (the EV chargers are not on the clamped circuits). 300: a commercial building
 # about 300 times the clamped circuits.
 MAX_CT_SCALE_FACTOR = 10_000.0
+# Phase-pair balancing. On a 3-phase service, a charger at the line-to-line voltage (e.g.
+# 208 V on 208Y/120) is wired across two of the three conductors and draws the same
+# current on both. Breakers trip per conductor, so each one is held to its own limit.
+PHASES = ("L1", "L2", "L3")
+PHASE_PAIRS = {"L1-L2": ("L1", "L2"), "L2-L3": ("L2", "L3"), "L3-L1": ("L3", "L1")}
+PHASE_PAIR_ROTATION = ("L1-L2", "L2-L3", "L3-L1")   # the usual installer rotation
+_TRAILING_NUMBER = re.compile(r"(\d+)$")
 
 
 class ConfigError(ValueError):
@@ -158,6 +170,10 @@ class SiteConfig:
     peak_demand_rate_per_kw: float | None = None       # $ per kW of monthly peak-window demand
     peak_energy_rate_per_kwh: float | None = None      # $ per kWh inside a peak window
     offpeak_energy_rate_per_kwh: float | None = None   # $ per kWh outside the peak windows
+    # chargers.phase_pairs: ((charger_id, "L1-L2" | "L2-L3" | "L3-L1"), ...), sorted by id.
+    # A charger not listed gets an assumed pair (see phase_pair_for). Only allowed where
+    # phase balancing applies (see phase_balancing).
+    charger_phase_pairs: tuple = ()
 
     def __post_init__(self):
         # Runs on every construction, including dataclasses.replace(), so a config can
@@ -244,6 +260,68 @@ class SiteConfig:
         self._check_rates()
         self._check_pricing()
         self._check_ct_meter()
+        self._check_phase_pairs()
+
+    def _check_phase_pairs(self):
+        pairs = self.charger_phase_pairs
+        if not isinstance(pairs, tuple) or not all(
+                isinstance(item, tuple) and len(item) == 2 for item in pairs):
+            raise ConfigError("chargers.phase_pairs must map charger ids to phase pairs")
+        ids = [charger_id for charger_id, _ in pairs]
+        if len(set(ids)) != len(ids):
+            raise ConfigError("chargers.phase_pairs lists a charger more than once")
+        for charger_id, pair in pairs:
+            _check_text("chargers.phase_pairs charger id", charger_id)
+            if charger_id == self.site_meter_id:
+                raise ConfigError(f"chargers.phase_pairs: {charger_id!r} is the site meter, not a charger")
+            if pair not in PHASE_PAIRS:
+                raise ConfigError(f"chargers.phase_pairs[{charger_id!r}] must be one of "
+                                  f"{', '.join(PHASE_PAIR_ROTATION)} (or null), got {pair!r}")
+        if pairs and not self.phase_balancing:
+            raise ConfigError(
+                "chargers.phase_pairs only applies when the chargers are wired line-to-line on a "
+                "3-phase service (chargers.voltage_v equal to electrical_service.voltage_v, e.g. "
+                f"208 V on 208Y/120); this site has {self.charger_voltage_v:g} V chargers on a "
+                f"{self.service_voltage_v:g} V {self.service_phases}-phase service")
+
+    @property
+    def phase_balancing(self) -> bool:
+        """True when every charger sits across two of the service's three conductors
+        (3-phase service, chargers at its line-to-line voltage, e.g. 208 V on 208Y/120),
+        so each conductor is held to max_phase_current_a. False otherwise, e.g. 208 V
+        chargers behind a step-down transformer on a 480 V service: their conductors are
+        not the ones the CT and the main breaker see, so only the total kW is managed."""
+        return self.service_phases == 3 and math.isclose(self.charger_voltage_v, self.service_voltage_v,
+                                                         rel_tol=0.01)
+
+    @property
+    def max_phase_current_a(self) -> float:
+        """The most each conductor (L1, L2, L3) may carry continuously: the main breaker's
+        continuous rating (80 % of its trip rating: the NEC's 125 % rule for continuous loads
+        such as EV charging, 210.20(A), 215.3 and 230.42(A); 100 % if the breaker is
+        100 %-rated), or the
+        transformer's full-load current if that is lower."""
+        breaker_share = 1.0 if self.breaker_100_percent_rated else STANDARD_BREAKER_CONTINUOUS
+        breaker_a = self.main_breaker_a * breaker_share
+        phase_factor = math.sqrt(3) if self.service_phases == 3 else 1.0
+        transformer_a = self.transformer_kva * 1000 / (self.service_voltage_v * phase_factor)
+        return min(breaker_a, transformer_a)
+
+    def phase_pair_configured(self, charger_id: str) -> bool:
+        return any(charger_id == cid for cid, _ in self.charger_phase_pairs)
+
+    def phase_pair_for(self, charger_id: str) -> str:
+        """The conductors a charger is wired across: chargers.phase_pairs, or, for a
+        charger not listed there, an ASSUMED pair from the usual installer rotation by the
+        number at the end of its id (CP_1 -> L1-L2, CP_2 -> L2-L3, CP_3 -> L3-L1, CP_4 ->
+        L1-L2, ...; an id without a number gets a fixed pair from a checksum of the id).
+        Fixed for a given id, so it never changes with connection order or a restart."""
+        for cid, pair in self.charger_phase_pairs:
+            if cid == charger_id:
+                return pair
+        match = _TRAILING_NUMBER.search(charger_id)
+        index = int(match.group(1)) - 1 if match else zlib.crc32(charger_id.encode("utf-8"))
+        return PHASE_PAIR_ROTATION[index % len(PHASE_PAIR_ROTATION)]
 
     def _check_ct_meter(self):
         if self.ct_source not in CT_SOURCES:
@@ -417,6 +495,7 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         if present and present != optional:
             raise ConfigError(f"{section}: give all of {sorted(optional)} or none "
                               f"(missing {sorted(optional - present)})")
+        present |= _OPTIONAL_SINGLE.get(section, set()) & set(data[section])
         _exact_keys(section, data[section], keys | present)
 
     site, chargers, telemetry = data["site"], data["chargers"], data["telemetry"]
@@ -488,7 +567,17 @@ def load_site_config(path: str | Path = DEFAULT_CONFIG_PATH) -> SiteConfig:
         peak_demand_rate_per_kw=_optional_num(tariff, "peak_demand_rate_per_kw"),
         peak_energy_rate_per_kwh=_optional_num(tariff, "peak_energy_rate_per_kwh"),
         offpeak_energy_rate_per_kwh=_optional_num(tariff, "offpeak_energy_rate_per_kwh"),
+        charger_phase_pairs=_parse_phase_pairs(chargers.get("phase_pairs", {})),
     )
+
+
+def _parse_phase_pairs(raw):
+    """{"CP_1": "L1-L2", "CP_2": null, ...} -> (("CP_1", "L1-L2"),), sorted by id. null
+    (or leaving a charger out) means the pair is assumed; SiteConfig checks the rest."""
+    if not isinstance(raw, dict):
+        raise ConfigError("chargers.phase_pairs must be an object mapping charger ids to "
+                          f"{', '.join(PHASE_PAIR_ROTATION)} or null")
+    return tuple(sorted((cid, pair) for cid, pair in raw.items() if pair is not None))
 
 
 def _relative_to(config_path: Path, value):

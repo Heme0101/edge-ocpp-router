@@ -105,6 +105,20 @@ def priority_tier(session: server.Session) -> dict:
             "basis": "SoC" if session.soc is not None else "kWh delivered"}
 
 
+def _phase_state(cfg, plan) -> dict:
+    """Per-conductor load (phase-pair balancing), in A, as of the last cycle."""
+    if not cfg.phase_balancing:
+        return {"enabled": False}
+    state = {"enabled": True, "limit_a": _num(cfg.max_phase_current_a, 1), "conductors": None}
+    if plan is not None and plan.phase_building_a is not None:
+        state["conductors"] = {
+            phase: {"building_a": _num(plan.phase_building_a[phase], 1),
+                    "ev_a": _num(plan.phase_ev_a[phase], 1),
+                    "total_a": _num(plan.phase_building_a[phase] + plan.phase_ev_a[phase], 1)}
+            for phase in plan.phase_building_a}
+    return state
+
+
 def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, demo=None,
                 page: dict | None = None) -> dict:
     """Everything the dashboard shows, from the controller's own state. Reads only:
@@ -156,6 +170,7 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
                     "charging_stopped": session.charging_stopped,
                     "tapered": plan is not None and key in plan.tapered,
                     "uncontrollable": session.uncontrollable,
+                    "phase_pair": (plan.phase_pairs or {}).get(key) if plan is not None else None,
                     "fallback_profile": session.used_fallback,
                     "peak_shifted_kwh": _num(session.peak_shift_kwh),
                     "savings_usd": cs.savings.energy_usd(session.peak_shift_kwh),
@@ -183,6 +198,7 @@ def build_state(cs: server.CentralSystem, alerts: AlertBuffer | None = None, dem
             "price_usd_per_mwh": _num(decision.price_usd_per_mwh, 2) if decision else None,
             "over_panel": cs.site_load_kw is not None and cs.site_load_kw > cfg.panel_limit_kw,
         },
+        "phases": _phase_state(cfg, plan),
         "telemetry": {
             "state": cs.telemetry_state,
             "stale": decision.telemetry_stale if decision else True,

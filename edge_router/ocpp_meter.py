@@ -36,6 +36,8 @@ class MeterReading:
     energy_wh: float | None = None    # energy register, Wh
     power_w: float | None = None      # power drawn right now, W
     current_a: float | None = None    # current drawn right now, A (highest phase)
+    # Current on each conductor (L1, L2, L3), A: only when all three are reported.
+    phase_current_a: tuple[float, float, float] | None = None
 
 
 def parse_meter_values(payload) -> MeterReading:
@@ -125,6 +127,13 @@ def _apply_samples(reading, samples):
             totals[measurand] = value
         elif phase != "skip":
             phases.setdefault(measurand, {})[phase] = value
+
+    per_phase_current = phases.get(CURRENT, {})
+    if all(p in per_phase_current for p in ("L1", "L2", "L3")):
+        values = tuple(per_phase_current[p] for p in ("L1", "L2", "L3"))
+        # A negative current is a garbled or backwards reading: not usable per conductor.
+        if all(v >= 0.0 for v in values):
+            reading.phase_current_a = values
 
     for measurand in _UNIT_SCALE:
         if measurand in totals:

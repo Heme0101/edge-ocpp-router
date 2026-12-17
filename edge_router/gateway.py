@@ -110,7 +110,8 @@ def split_with_cap(active, pool_kw, caps):
     return result
 
 
-def allocate_power(weights, budget_kw, cfg: SiteConfig, caps=None, arrival=None):
+def allocate_power(weights, budget_kw, cfg: SiteConfig, caps=None, arrival=None, *,
+                   phase_pairs=None, phase_room_w=None):
     """Decide each charger's power in kW.
 
     weights: {charger_id: priority weight} (see session_weight).
@@ -125,9 +126,22 @@ def allocate_power(weights, budget_kw, cfg: SiteConfig, caps=None, arrival=None)
     at most its cap; the total never exceeds the budget; and a car never gets a share too
     small to charge with (under min_charger_kw): it gets 0.0 and its power goes to the others.
 
+    phase_pairs / phase_room_w (phase-pair balancing, both or neither): {charger_id:
+          ("L1", "L2")}, the two conductors each car's charger is wired across, and
+          {"L1": W, "L2": W, "L3": W}, how much charger power (at the charger voltage) each
+          conductor can still take. A car's power counts on BOTH of its conductors. Then
+          the shares are weighted max-min fair ("water-filling"): every car rises in
+          proportion to its weight until it reaches its cap, the budget runs out, or one
+          of its conductors is full; a full conductor holds back only the cars on it, and
+          the others keep rising. A car whose share is under the minimum sits out (the
+          lowest priority one first) and the rest are shared again. With room on every
+          conductor this gives exactly the same result as without phase_pairs.
+
     The arithmetic is exact: watts are integers and weights are Fractions, so no binary
     rounding error can creep into a share. Each share is rounded down to a whole watt.
     """
+    if (phase_pairs is None) != (phase_room_w is None):
+        raise ValueError("give both phase_pairs and phase_room_w, or neither")
     caps = caps or {}
     max_w = watts_floor(cfg.max_charger_kw)
     min_w = watts_ceil(cfg.min_charger_kw)
@@ -140,6 +154,13 @@ def allocate_power(weights, budget_kw, cfg: SiteConfig, caps=None, arrival=None)
     # Priority order: highest weight first; equal weights, first come first served.
     candidates.sort(key=lambda cid: (-weights[cid],
                                      arrival[cid] if arrival is not None else listed[cid]))
+
+    if phase_pairs is not None:
+        shares = _allocate_with_phases(candidates, weights, car_caps, budget_w, min_w,
+                                       phase_pairs, phase_room_w)
+        power_reserved_kw = {cid: 0.0 for cid in weights}
+        power_reserved_kw.update({cid: w / 1000 for cid, w in shares.items()})
+        return power_reserved_kw
 
     def split(count):
         active = {cid: Fraction(weights[cid]) for cid in candidates[:count]}
@@ -163,6 +184,65 @@ def allocate_power(weights, budget_kw, cfg: SiteConfig, caps=None, arrival=None)
     power_reserved_kw = {cid: 0.0 for cid in weights}   # everyone appears, default 0.0
     power_reserved_kw.update({cid: w / 1000 for cid, w in shares.items()})
     return power_reserved_kw
+
+
+def water_fill(weights, caps, constraints):
+    """Weighted max-min fair shares under several shared limits.
+
+    weights: {car: Fraction > 0}; caps: {car: int W}; constraints: [(capacity_w, {cars})].
+    Every car's share is weight x level. The level rises for all cars together; a car
+    stops rising when it reaches its cap or when any limit it shares becomes full (then
+    every car in that limit stops). The rest keep rising. Returns {car: Fraction W}.
+    Every limit and every cap holds exactly (capacities below 0 count as 0).
+    """
+    shares, active = {}, set(weights)
+    constraints = [(max(0, capacity), set(members) & set(weights)) for capacity, members in constraints]
+    while active:
+        candidates, full = [], []
+        for capacity, members in constraints:
+            rising = members & active
+            if not rising:
+                continue
+            used = sum(shares[car] for car in members if car in shares)
+            level = (capacity - used) / sum(weights[car] for car in rising)
+            candidates.append(level)
+            full.append((level, rising))
+        car_levels = {car: Fraction(caps[car]) / weights[car] for car in active}
+        level = max(Fraction(0), min(candidates + list(car_levels.values())))
+        stopped = {car for car, car_level in car_levels.items() if car_level <= level}
+        for limit_level, rising in full:
+            if limit_level <= level:
+                stopped |= rising
+        for car in stopped:
+            shares[car] = min(weights[car] * level, Fraction(caps[car]))
+        active -= stopped
+    return shares
+
+
+def _allocate_with_phases(candidates, weights, car_caps, budget_w, min_w, phase_pairs, phase_room_w):
+    """allocate_power with phase-pair limits. candidates: in priority order, highest first.
+    Returns {car: int W} for the cars that charge."""
+    order = list(candidates)
+    while True:
+        constraints = [(budget_w, set(order))]
+        constraints += [(phase_room_w[phase], {car for car in order if phase in phase_pairs[car]})
+                        for phase in sorted(phase_room_w)]
+        shares = {car: math.floor(share) for car, share in
+                  water_fill({car: Fraction(weights[car]) for car in order},
+                             {car: car_caps[car] for car in order}, constraints).items()}
+        too_small = [car for car in order if shares[car] < min_w]
+        if not too_small:
+            return shares
+        # Dropping a car never lowers anyone else's share, so the others are re-shared.
+        order.remove(too_small[-1])
+
+
+def phase_load_w(values_w, phase_pairs, phases, reserved_phase_w=None):
+    """{phase: W} on each conductor: every car's watts on both of its conductors, plus
+    what is reserved there."""
+    reserved_phase_w = reserved_phase_w or {}
+    return {phase: reserved_phase_w.get(phase, 0)
+            + sum(w for key, w in values_w.items() if phase in phase_pairs[key]) for phase in phases}
 
 
 def estimate_other_load_kw(site_total_kw, ev_draws_kw, ev_draws_high_kw=None, previous_kw=None):
@@ -190,7 +270,8 @@ def estimate_other_load_kw(site_total_kw, ev_draws_kw, ev_draws_high_kw=None, pr
     return max(0, watts_ceil(estimate)) / 1000
 
 
-def hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w):
+def hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w, *, phase_pairs=None,
+                    phase_room_w=None, reserved_phase_w=None):
     """Skip cuts too small to matter, bounded across the whole site.
 
     A cut smaller than the CT meter's own accuracy only chases measurement noise and
@@ -199,20 +280,30 @@ def hold_small_cuts(send_w, committed_w, accepted_w, tolerance_w):
     within tolerance_w (the meter's accuracy). Anything beyond that, and any cut that
     stops a car (to 0 W), goes out at once. Only a car whose accepted limit is known and
     has nothing newer in flight can be held. Integer watts.
+    With phase_pairs / phase_room_w / reserved_phase_w (see transition_safe_limits), a
+    cut is only held if both of its conductors stay within their limit.
     """
     result = dict(send_w)
     cuts = sorted((committed_w[key] - watts, str(key), key) for key, watts in send_w.items()
                   if 0 < watts < committed_w[key] and accepted_w.get(key) == committed_w[key])
+    load = (phase_load_w(result, phase_pairs, phase_room_w, reserved_phase_w)
+            if phase_pairs is not None else None)
     held = 0
     for size, _, key in cuts:
         if held + size > tolerance_w:
             break
+        if load is not None:
+            if any(load[phase] + size > phase_room_w[phase] for phase in phase_pairs[key]):
+                continue
+            for phase in phase_pairs[key]:
+                load[phase] += size
         result[key] = committed_w[key]
         held += size
     return result
 
 
-def transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, priority, min_w):
+def transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, priority, min_w, *,
+                           phase_pairs=None, phase_room_w=None, reserved_phase_w=None):
     """The limits that are safe to send RIGHT NOW on the way to `targets_w`.
 
     A charger only lowers its draw once it has accepted a new limit, so until then every
@@ -227,6 +318,10 @@ def transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, priorit
     All values are integer watts. Guarantees: sum(result) + reserved_w <= budget_w
     whenever sum(committed) + reserved_w <= budget_w, and no car's limit ever rises
     while that would not hold.
+
+    Phase-pair balancing: phase_pairs {key: (conductor, conductor)}, phase_room_w
+    {conductor: W} and reserved_phase_w {conductor: W}. The same guarantee then holds on
+    every conductor: an increase also needs headroom on BOTH of its conductors.
     """
     result, increases = {}, []
     for key, target in targets_w.items():
@@ -236,14 +331,25 @@ def transition_safe_limits(targets_w, committed_w, budget_w, reserved_w, priorit
             increases.append(key)
             result[key] = committed_w[key]          # stays put unless headroom allows more
     headroom = budget_w - reserved_w - sum(committed_w.values())
+    phase_headroom = None
+    if phase_pairs is not None:
+        load = phase_load_w(committed_w, phase_pairs, phase_room_w, reserved_phase_w)
+        phase_headroom = {phase: phase_room_w[phase] - load[phase] for phase in phase_room_w}
     for key in sorted(increases, key=lambda k: (-priority[k], str(k))):
         if headroom <= 0:
             break
         grant = min(targets_w[key] - committed_w[key], headroom)
+        if phase_headroom is not None:
+            grant = min([grant] + [phase_headroom[phase] for phase in phase_pairs[key]])
+            if grant <= 0:
+                continue                            # a full conductor: other cars may still fit
         if result[key] + grant < min_w:
             continue
         result[key] += grant
         headroom -= grant
+        if phase_headroom is not None:
+            for phase in phase_pairs[key]:
+                phase_headroom[phase] -= grant
     return result
 
 
