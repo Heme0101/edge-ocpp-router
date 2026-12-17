@@ -518,8 +518,8 @@ def test_read_arguments_are_checked():
 def test_shipped_configs_read_a_shelly_on_loopback():
     for path in (DEFAULT_CONFIG_PATH, DEMO_CONFIG_PATH):
         cfg = load_site_config(path)
-        assert cfg.ct_source == "shelly_modbus" and cfg.shelly_ip == "127.0.0.1"
-        assert cfg.ct_meter_port == 5020 and cfg.ct_meter_stale_after_s == 2.0 and cfg.ct_stale_after_s == 2.0
+        assert cfg.ct_source == "shelly_modbus" and cfg.shelly_ip == "10.0.0.230"
+        assert cfg.ct_meter_port == 502 and cfg.ct_meter_stale_after_s == 2.0 and cfg.ct_stale_after_s == 2.0
         assert cfg.ct_poll_interval_s < cfg.ct_meter_stale_after_s and cfg.ct_timeout_s < cfg.ct_meter_stale_after_s
 
 

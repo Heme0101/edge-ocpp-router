@@ -53,7 +53,7 @@
   },
   "ct_meter": {
     "source": "shelly_modbus",
-    "shelly_ip": "127.0.0.1",
+    "shelly_ip": "10.0.0.230",
     "port": null,
     "unit_id": 1,
     "poll_interval_s": 0.5,
