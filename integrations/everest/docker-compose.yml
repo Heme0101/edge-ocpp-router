@@ -1,0 +1,36 @@
+# EVerest (open-source charger software) as a simulated charging station with two plugs
+# and two simulated cars, talking OCPP 1.6J to the edge router's demo on 127.0.0.1:9000.
+# Start it with ./start.sh, not directly: start.sh writes the charger's OCPP settings
+# (with its password) to data/everest_ocpp_config.json first. See README "EVerest".
+name: everest-edge-router
+
+services:
+  mqtt-server:                    # EVerest's internal message bus
+    image: ghcr.io/everest/everest-demo/mqtt-server:${TAG}
+    ports:
+      - "127.0.0.1:1883:1883"     # this computer only: it has no password
+    logging:
+      driver: none
+
+  manager:                        # the charger and the cars
+    image: ghcr.io/everest/everest-demo/manager:${TAG}
+    # Host networking: inside this container 127.0.0.1 is this computer, so it reaches
+    # the router, which listens on 127.0.0.1 only.
+    network_mode: host
+    depends_on:
+      - mqtt-server
+    environment:
+      - MQTT_SERVER_ADDRESS=127.0.0.1
+    entrypoint: "sh /ext/build/run-scripts/run-sil-ocpp.sh"   # EVerest's OCPP 1.6 setup
+    volumes:
+      - ${OCPP_CONFIG_FILE}:${OCPP_CONFIG_IN_IMAGE}
+
+  node-red:                       # the control page: http://127.0.0.1:1880/ui
+    image: ghcr.io/everest/everest-demo/nodered:${TAG}
+    depends_on:
+      - mqtt-server
+    environment:
+      - MQTT_SERVER_ADDRESS=mqtt-server
+      - FLOWS=/config/config-sil-two-evse-flow.json
+    ports:
+      - "127.0.0.1:1880:1880"

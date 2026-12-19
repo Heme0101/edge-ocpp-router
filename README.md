@@ -81,10 +81,13 @@ edge-ocpp-router/
 │   ├── site_config.json      the real site's configuration
 │   ├── site_config.demo.json the demo site's configuration
 │   ├── credentials.json      password hashes (git-ignored, created by edge_router.auth)
+│   ├── sim_passwords.json    plain-text simulator passwords (git-ignored)
 │   └── tls/                  certificates and keys (git-ignored, created by edge_router.tls)
+├── integrations/
+│   └── everest/              EVerest (real charger software) in Docker as an outside charger
 ├── tests/                    pytest suite (conftest.py + test_*.py)
 ├── tailwind/                 sources for rebuilding the dashboard CSS
-├── data/                     runtime output: sessions.jsonl (git-ignored, created on demand)
+├── data/                     runtime output (git-ignored): sessions.jsonl, EVerest password and settings
 ├── pytest.ini
 └── requirements.txt / requirements-dev.txt
 ```
@@ -161,7 +164,16 @@ venv/bin/pytest -q
 venv/bin/python -m edge_router.sim.demo            # then open http://localhost:8000
 venv/bin/python -m edge_router.sim.demo --tls      # chargers on wss:// (needs: python -m edge_router.tls dev-certs, once)
 venv/bin/python -m edge_router.sim.demo --offline  # never fetch the live CAISO price
+venv/bin/python -m edge_router.sim.demo --simulated-shelly   # pretend Shelly, when the real one is unplugged
+venv/bin/python -m edge_router.sim.demo --credentials data/everest_credentials.json   # also let EVerest in
 ```
+
+`config/site_config.demo.json` names the physical Shelly (`ct_meter.shelly_ip`). When it is
+unplugged the router gets no building reading and, by design, holds every car together to
+the 2 kW safe floor. `--simulated-shelly` runs the pretend meter on `127.0.0.1:5020`
+instead, driven by the dashboard's building-load slider and HVAC button. Between 4 and 9 PM
+Pacific the PG&E peak window also caps all cars together at 5 kW; turn it off with the
+dashboard's peak toggle to see full charging in the evening.
 
 The demo runs the real controller, ten simulated chargers and a simulated Shelly Pro 3EM
 CT meter (Modbus TCP on `127.0.0.1:5020`, polled like the real one) in one process, using
@@ -292,6 +304,91 @@ Paste the new `tailwind/dashboard.css` over the first `<style>` block in
 | `--reject-all CP_2` | CP_2 rejects every profile, so the server sends RemoteStopTransaction and raises a CRITICAL alert. |
 | `--ct-dropout-after 10` | The CT goes silent after 10 s; the budget drops to the 2.0 kW floor once the last reading is `stale_after_s` old (2 s for the Shelly, 15 s for an OCPP meter). |
 | `--time-scale 600 --battery-kwh 5` | Speeds up charging to watch cars fill up and taper off. |
+
+## EVerest: a real charger program as an outside charger
+
+[EVerest](https://github.com/EVerest) is open-source software that runs *inside* EV
+chargers (a Linux Foundation Energy project, started by PIONIX). Its demo images simulate
+a charging station and the cars plugged into it, using the same code a real charger runs.
+`integrations/everest/` starts one in Docker and connects it to the router's demo over
+OCPP 1.6J, so the router controls charger software it did not write, not just its own
+simulator.
+
+What runs, all on this computer:
+
+| Part | What it is |
+|---|---|
+| `manager` container | **The charging station `EVEREST_1`** with two plugs, and **two simulated cars**. Its OCPP module talks to the router. |
+| `node-red` container | **The control page**, http://127.0.0.1:1880/ui: buttons that act out what a driver does. |
+| `mqtt-server` container | EVerest's internal message bus between those parts. |
+
+On the router's dashboard the station shows as two cards, one per plug:
+**`EVEREST_1`** (plug 1) and **`EVEREST_1/2`** (plug 2).
+
+### Run it
+
+Needs Docker (with permission to use it, or `sudo`) and Python 3. From the repository root:
+
+```bash
+# Once: give the station a password. Both files are in data/, which git ignores.
+venv/bin/python -m edge_router.auth --credentials data/everest_credentials.json \
+    add EVEREST_1 --password-file data/everest_password.json
+
+# Terminal 1: the router's demo, letting EVEREST_1 in (no --tls: EVerest is set up for ws://)
+venv/bin/python -m edge_router.sim.demo --credentials data/everest_credentials.json --simulated-shelly
+
+# Terminal 2: EVerest
+integrations/everest/start.sh
+```
+
+The router prints `Also accepting, with their own passwords: EVEREST_1`, and then
+`EVEREST_1 connected` once EVerest is up. `start.sh` first stops EVerest's own AC demo
+(`everest-ac-demo`) if it is running: that one has no OCPP and holds port 1880.
+
+### Charge a car
+
+On http://127.0.0.1:1880/ui, start with **Connector 2 [Basic Charging]**:
+
+1. **Car Plugin**.
+2. Within **30 seconds**, in the **RFID** box: set **connectors** to `2` (which plug the
+   card is for, not how many) and press **Swipe RFID**. This is the driver tapping a
+   charging card. EVerest will not start without it, and after 30 s it gives up and shows
+   **Finishing**. The router accepts every card.
+3. The router's card for `EVEREST_1/2` shows a limit and the real draw. EVerest's
+   **Max Current** shows the limit the router set, and **Kilowatt** what the car draws.
+4. Raise the building load or press the HVAC spike on the router's dashboard: the router
+   cuts `EVEREST_1/2`, and EVerest's Kilowatt gauge drops.
+
+**Car unplug** ends the session. **Connector 1 [ISO15118]** uses the digital car-charger
+protocol ISO 15118, which needs network settings that host networking (below) does not
+give it, so it may not charge here; connector 2 is enough to show the control.
+
+No **SoC** is shown: on AC charging the car only receives "you may draw up to X amps" and
+cannot report its battery level, as on most real AC chargers. The router then ranks the
+car by kWh delivered.
+
+### How it is wired, and why
+
+| Problem | What `start.sh` / `docker-compose.yml` do |
+|---|---|
+| EVerest's standard AC demo has no OCPP, so it never contacts any server. | Runs EVerest's OCPP 1.6 setup (`run-sil-ocpp.sh`) instead. |
+| The router listens on 127.0.0.1 only; inside a normal container, 127.0.0.1 is the container itself. | The `manager` container uses host networking, so 127.0.0.1 is this computer. The router keeps its loopback-only, password-required setup. |
+| EVerest's settings point at another server. | Copies EVerest's own OCPP 1.6 settings out of its image and changes only: the id (`EVEREST_1`), the address (`127.0.0.1:9000/EVEREST_1`), Security Profile 1 (HTTP Basic password over `ws://`) with the password from `data/everest_password.json`, and power and current readings every 5 s. The result is `data/everest_ocpp_config.json`, readable by the owner only. |
+| The demo only knows its own simulated chargers' passwords. | `demo --credentials` also accepts the ids in that file; an id that clashes with the demo's own chargers or meter is refused. |
+| EVerest's message bus and control page have no password. | Both are published on 127.0.0.1 only, never on the network. |
+
+`TAG` (default `2025.10.0-single-phase`, the everest-demo release this was tested with),
+`CHARGER_ID`, `ROUTER` and `PASSWORD_FILE` can be overridden in the environment.
+
+### When it does not work
+
+| Router says | Meaning |
+|---|---|
+| nothing about `EVEREST_1` | EVerest is not reaching it: `docker logs everest-edge-router-manager-1`. |
+| `refused a connection as EVEREST_1 ... unknown id or wrong password` | The router was started without `--credentials data/everest_credentials.json`, or the password changed: rerun `start.sh`. |
+| `EVEREST_1 did not answer the site default profile` once after connecting | Harmless: EVerest ignores requests until it has introduced itself (BootNotification); the router retries. |
+| cards say **no recent reading**, status **Finishing** | No session started: swipe RFID within 30 s of plugging in. |
+| plug **EVSE paused**, limit 0 W | The router has no power to give: an unreachable Shelly (use `--simulated-shelly`) or the PG&E peak cap. |
 
 ## How a cycle decides power
 
