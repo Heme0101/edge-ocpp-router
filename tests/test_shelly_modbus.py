@@ -5,6 +5,7 @@ dashboard's "CT Meter Telemetry (Modbus TCP)" card. All offline: every server is
 127.0.0.1."""
 import asyncio
 import dataclasses
+import ipaddress
 import json
 import logging
 import math
@@ -515,10 +516,13 @@ def test_read_arguments_are_checked():
 
 # ---------------------------------------------------------------- config
 
-def test_shipped_configs_read_a_shelly_on_loopback():
+def test_shipped_configs_read_a_physical_shelly():
+    """Both configs name the physical meter on the private network (its address is set
+    by the home router's DHCP, so only its kind is pinned here) on the Modbus TCP port."""
     for path in (DEFAULT_CONFIG_PATH, DEMO_CONFIG_PATH):
         cfg = load_site_config(path)
-        assert cfg.ct_source == "shelly_modbus" and cfg.shelly_ip == "10.0.0.230"
+        address = ipaddress.ip_address(cfg.shelly_ip)
+        assert cfg.ct_source == "shelly_modbus" and address.is_private and not address.is_loopback
         assert cfg.ct_meter_port == 502 and cfg.ct_meter_stale_after_s == 2.0 and cfg.ct_stale_after_s == 2.0
         assert cfg.ct_poll_interval_s < cfg.ct_meter_stale_after_s and cfg.ct_timeout_s < cfg.ct_meter_stale_after_s
 
