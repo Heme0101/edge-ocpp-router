@@ -1169,3 +1169,16 @@ def test_a_bad_simulated_extra_load_is_ignored(scfg, bad):
 def test_dashboard_shows_the_simulated_spike_on_the_ct_card():
     html = dashboard.DASHBOARD_HTML.read_bytes()
     assert b"ct.simulated_extra_kw" in html and b"HVAC spike (simulated)" in html
+
+
+def test_demo_simulated_shelly_switch_replaces_a_physical_meter():
+    """demo --simulated-shelly: the real meter is unplugged, so read the simulator on
+    127.0.0.1:5020 instead of falling to the safe floor."""
+    from edge_router.config import SHELLY_SIM_PORT, load_site_config
+    from edge_router.sim.demo import DEMO_CONFIG_PATH, with_simulated_shelly
+    physical = dataclasses.replace(load_site_config(DEMO_CONFIG_PATH), shelly_ip="10.0.0.230", shelly_port=None)
+    simulated = with_simulated_shelly(physical)
+    assert (simulated.shelly_ip, simulated.ct_meter_port) == ("127.0.0.1", SHELLY_SIM_PORT)
+    assert dataclasses.replace(simulated, shelly_ip=physical.shelly_ip) == physical   # nothing else changed
+    with pytest.raises(SystemExit, match="not shelly_modbus"):
+        with_simulated_shelly(dataclasses.replace(physical, ct_source="ocpp"))

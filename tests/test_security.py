@@ -292,3 +292,43 @@ def test_demo_tls_needs_the_dev_certificates(tmp_path):
 def test_demo_tls_uses_the_dev_certificates(certs):
     server_ssl, client_ssl = demo_module.demo_tls(certs["cert"].parent)
     assert server_ssl is not None and client_ssl.verify_mode.name == "CERT_REQUIRED"
+
+
+# --------------------------------------------------------------------------- outside chargers (EVerest)
+
+def test_demo_lets_in_an_outside_charger_with_its_own_password_only(cfg, tmp_path):
+    """demo --credentials: an outside charger (EVerest in Docker) connects with the
+    password in the file; without it, or with a wrong one, it is still refused."""
+    path = tmp_path / "credentials.json"
+    password = "Everest-Password-12345"
+    auth.save_credentials(path, {"EVEREST_1": auth.hash_password(password)})
+    outside = demo_module.outside_charger_hashes(path, ["SITE_METER", "CP_1"])
+    hashes = {i: auth.hash_password(p) for i, p in IDS.items()} | outside
+
+    async def attempt(url, charger_id, password):
+        try:
+            async with connect(f"{url}/{charger_id}", subprotocols=["ocpp1.6"],
+                               additional_headers=auth_headers(charger_id, password), open_timeout=5):
+                return "connected"
+        except InvalidStatus as error:
+            return error.response.status_code
+
+    async def test(cs, demo, url):
+        return [await attempt(url, "EVEREST_1", password),
+                await attempt(url, "EVEREST_1", None),
+                await attempt(url, "EVEREST_1", "Wrong-Password-1234567"),
+                await attempt(url, "CP_1", IDS["CP_1"])]
+    results = asyncio.run(with_site(cfg, test, authenticator=auth.Authenticator(hashes)))
+    assert results == ["connected", 401, 401, "connected"]
+
+
+def test_outside_charger_may_not_reuse_a_demo_id(tmp_path):
+    path = tmp_path / "credentials.json"
+    auth.save_credentials(path, {"CP_1": auth.hash_password("Some-Password-1234567")})
+    with pytest.raises(auth.CredentialsError, match="CP_1 is one of the demo's own"):
+        demo_module.outside_charger_hashes(path, ["SITE_METER", "CP_1"])
+
+
+def test_outside_credentials_file_must_exist(tmp_path):
+    with pytest.raises(auth.CredentialsError, match="not found"):
+        demo_module.outside_charger_hashes(tmp_path / "missing.json", ["CP_1"])

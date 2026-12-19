@@ -5,6 +5,14 @@ dashboard with demo controls, all in one process.
     python -m edge_router.sim.demo --tls    chargers connect over wss:// with the
                                             certificates in config/tls/ (make them once
                                             with: python -m edge_router.tls dev-certs)
+    python -m edge_router.sim.demo --credentials data/everest_credentials.json
+                                            also let in chargers from outside the demo
+                                            (e.g. EVerest in Docker), each with its own
+                                            password from python -m edge_router.auth add
+    python -m edge_router.sim.demo --simulated-shelly
+                                            use the simulated Shelly on 127.0.0.1 even
+                                            when the config names a physical one (e.g.
+                                            the real meter is unplugged)
 
 The dashboard's controls change the SIMULATED building: the base (non-EV) load, a
 temporary HVAC spike, and the tariff peak window. With a physical Shelly (a non-loopback
@@ -204,13 +212,36 @@ def demo_tls(tls_dir=DEMO_TLS_DIR):
             tls.client_context(tls_dir / "ca.pem"))
 
 
+def with_simulated_shelly(cfg):
+    """cfg with the Shelly Pro 3EM on 127.0.0.1 (the demo then runs its simulated one
+    there, on the simulator's port) instead of a physical meter. Raises SystemExit if
+    the config does not read a Shelly at all."""
+    if cfg.ct_source != "shelly_modbus":
+        raise SystemExit("--simulated-shelly: ct_meter.source is not shelly_modbus in this config")
+    return dataclasses.replace(cfg, shelly_ip="127.0.0.1", shelly_port=None)
+
+
+def outside_charger_hashes(path, demo_ids) -> dict[str, str]:
+    """-> {id: password hash} from a credentials file, for chargers outside the demo
+    (e.g. EVerest). Raises auth.CredentialsError if the file is unusable or names one of
+    the demo's own ids (the demo gives those a fresh random password every run)."""
+    hashes = auth.load_credentials(path)
+    clash = sorted(set(hashes) & set(demo_ids))
+    if clash:
+        raise auth.CredentialsError(f"{path}: {', '.join(clash)} is one of the demo's own simulated "
+                                    f"chargers or its site meter; give the outside charger another id")
+    return hashes
+
+
 async def run(cfg, args):
     cs = server.CentralSystem(cfg)
     # Every simulated charger and the meter log in with their own password, as on a real
     # site (OCPP 1.6 Security Profile 1). The passwords are random and live in memory only.
     ids = [cfg.site_meter_id, *(charger_id for charger_id, _ in args.cars)]
+    outside = outside_charger_hashes(args.credentials, ids) if args.credentials else {}
     passwords = {charger_id: auth.generate_password() for charger_id in ids}
     hashes = await asyncio.to_thread(lambda: {i: auth.hash_password(p) for i, p in passwords.items()})
+    hashes.update(outside)
     server_ssl, client_ssl = demo_tls() if args.tls else (None, None)
     ws_server = await server.start_server(cs, cfg.host, cfg.port, authenticator=auth.Authenticator(hashes),
                                           ssl_context=server_ssl)
@@ -249,6 +280,8 @@ async def run(cfg, args):
     print(f"Dashboard: http://{cfg.host}:{web.port}   (Ctrl+C to stop)", flush=True)
     print(f"Chargers connect to {url} ({'TLS, ' if server_ssl else 'no TLS, '}password required)", flush=True)
     print(f"CT meter: {ct_text}", flush=True)
+    if outside:
+        print(f"Also accepting, with their own passwords: {', '.join(sorted(outside))}", flush=True)
     tasks = [asyncio.create_task(server.allocation_loop(cs))]
     tasks += [asyncio.create_task(task) for task in ct_tasks]
     tasks += [asyncio.create_task(charger.run(url)) for charger in chargers]
@@ -284,6 +317,12 @@ def main():
                         help="simulated battery seconds per real second (SoC visibly rises)")
     parser.add_argument("--tls", action="store_true",
                         help="chargers connect over wss:// using config/tls/ (python -m edge_router.tls dev-certs)")
+    parser.add_argument("--credentials", metavar="PATH",
+                        help="also accept the chargers in this credentials file (python -m edge_router.auth "
+                             "--credentials PATH add ID), e.g. EVerest running in Docker")
+    parser.add_argument("--simulated-shelly", action="store_true",
+                        help="use the simulated Shelly Pro 3EM on 127.0.0.1 instead of the physical one "
+                             "in the config (when the real meter is not connected)")
     parser.add_argument("--offline", action="store_true",
                         help="never fetch the live CAISO price: always use the built-in schedule")
     parser.add_argument("--verbose", action="store_true", help="log every allocation cycle")
@@ -299,10 +338,14 @@ def main():
         raise SystemExit("--base-load-kw must be from 0 to --max-base-load-kw")
     if args.offline:
         cfg = dataclasses.replace(cfg, caiso_live_fetch=False)
+    if args.simulated_shelly:
+        cfg = with_simulated_shelly(cfg)
     try:
         asyncio.run(run(cfg, args))
     except tls.TLSError as error:
         raise SystemExit(f"TLS error: {error}")
+    except auth.CredentialsError as error:
+        raise SystemExit(f"credentials error: {error}")
     except KeyboardInterrupt:
         pass
 
